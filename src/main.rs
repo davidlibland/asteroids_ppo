@@ -417,7 +417,7 @@ fn laser_fire(
         commands.spawn((
             Laser { lifetime: LASER_LIFETIME },
             Velocity(vel),
-            Transform::from_translation(tip),
+            Transform::from_translation(tip).with_rotation(ship_transform.rotation),
             Sprite {
                 color: Color::srgb(1.0, 0.8, 0.2),
                 custom_size: Some(Vec2::new(3.0, 12.0)),
