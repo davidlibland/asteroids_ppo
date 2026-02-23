@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = { version = "0.15", features = ["default"] }
+bevy = { version = "0.15", features = ["default", "serialize"] }
 rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+burn = { version = "0.20", features = ["ndarray"] }
 
 [profile.dev]
 opt-level = 1
