@@ -1,12 +1,12 @@
-use bevy::prelude::*;
+use bevy::{prelude::*};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use burn::{prelude::*, nn::{Linear, LinearConfig, Relu}, backend::{NdArray, Autodiff}};
+use burn::{prelude::*, nn::{Linear, LinearConfig, LayerNorm, LayerNormConfig}, backend::{NdArray, Autodiff}};
 use burn::module::AutodiffModule;
 use burn::module::Initializer;
 use burn::optim::{Adam, GradientsParams, Optimizer};
 use burn::optim::adaptor::OptimizerAdaptor;
-use burn::tensor::{TensorData, activation::log_softmax};
+use burn::tensor::{TensorData, activation::log_softmax, activation::silu};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use tensorboard_rs::summary_writer::SummaryWriter;
@@ -14,6 +14,10 @@ use std::fs;
 
 use crate::constants::*;
 use crate::components::{Asteroid, EnemyShip, PlayerShip, Velocity};
+
+// Constants:
+
+const USE_VALUE_NET: bool = true;
 
 // --- Trajectory Types ---
 
@@ -71,9 +75,10 @@ pub struct Trajectory {
 #[allow(dead_code)]
 #[derive(Serialize, Deserialize)]
 pub struct StateActionReward {
-    pub state: ShipState,
+    pub flat_state: Vec<f32>,
     pub action: Action,
-    pub reward: f32,
+    pub advantage: f32,
+    pub value_target: f32,
 }
 
 impl Trajectory {
@@ -86,38 +91,38 @@ impl Trajectory {
     }
 }
 
-// --- Policy Network ---
+// --- Policy & Value Network ---
 
 /// The NdArray CPU backend used for all policy inference.
 pub type AiBackend = NdArray;
 /// Autodiff wrapper around AiBackend; used during training.
 pub type TrainBackend = Autodiff<AiBackend>;
 /// Concrete optimizer type for the policy network.
-pub type PolicyOptim = OptimizerAdaptor<Adam, PolicyNet<TrainBackend>, TrainBackend>;
+pub type RLOptim = OptimizerAdaptor<Adam, RLNet<TrainBackend>, TrainBackend>;
 
 /// Two-layer policy network shared by all AI ships.
 /// Input: nearest object features; output: 7 logits (3 turn + 2 thrust + 2 laser).
 #[derive(Module, Debug)]
-pub struct PolicyNet<B: Backend> {
+pub struct RLNet<B: Backend> {
     efc1: Linear<B>,
-    activation1: Relu,
+    norm1: LayerNorm<B>,
     efc2: Linear<B>,
-    activation2: Relu,
+    norm2: LayerNorm<B>,
     dfc1: Linear<B>,
-    activation3: Relu,
+    norm3: LayerNorm<B>,
     dfc2: Linear<B>,
 }
 
-impl<B: Backend> PolicyNet<B> {
-    pub fn new(device: &B::Device) -> Self {
+impl<B: Backend> RLNet<B> {
+    pub fn new(device: &B::Device, output_dim: usize) -> Self {
         Self {
             efc1: LinearConfig::new(NET_INPUT_DIM, NET_HIDDEN_DIM).init(device),
-            activation1: Relu::new(),
+            norm1: LayerNormConfig::new( NET_HIDDEN_DIM).init(device),
             efc2: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
-            activation2: Relu::new(),
+            norm2: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
             dfc1: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
-            activation3: Relu::new(),
-            dfc2: LinearConfig::new(NET_HIDDEN_DIM, POLICY_OUTPUT_DIM)
+            norm3: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
+            dfc2: LinearConfig::new(NET_HIDDEN_DIM, output_dim)
                 .with_initializer(Initializer::Zeros)
                 .init(device),
         }
@@ -125,27 +130,34 @@ impl<B: Backend> PolicyNet<B> {
 
     pub fn forward(&self, xs: Tensor<B, 3>) -> Tensor<B, 2> {
         let xs: Tensor<B, 3> = self.efc1.forward(xs);
-        let xs = self.activation1.forward(xs);
+        let xs = self.norm1.forward(xs);
+        let xs = silu(xs);
         let xs = self.efc2.forward(xs);
-        let xs = self.activation2.forward(xs);
         // Max-pool over the object dimension → [B, H]
         let x: Tensor<B, 2> = xs.max_dim(1).squeeze_dim(1);
+        let x = self.norm2.forward(x);
+        let x = silu(x);
         let x = self.dfc1.forward(x);
-        let x = self.activation3.forward(x);
+        let x = self.norm3.forward(x);
+        let x = silu(x);
         let x = self.dfc2.forward(x);
         x
     }
 }
 
-/// Bevy resource holding the shared policy network and optimizer.
-/// `PolicyNet<TrainBackend>` and `PolicyOptim` are not `Sync` (burn's autodiff
-/// tensors use `OnceCell` internally), so we wrap them in `Mutex` to satisfy
-/// Bevy's `Resource: Sync` bound.  The mutexes are never actually contended
-/// since Bevy serialises `Res`/`ResMut` access at the scheduler level.
+/// All four non-Sync training objects in one place so a single Mutex satisfies
+/// Bevy's `Resource: Sync` bound.  `Option<_>` on the nets lets us take them
+/// by value for the optimizer step without unsafe code.
+pub struct RLInner {
+    pub policy_net: Option<RLNet<TrainBackend>>,
+    pub value_net: Option<RLNet<TrainBackend>>,
+    pub policy_optim: RLOptim,
+    pub value_optim: RLOptim,
+}
+
 #[derive(Resource)]
 pub struct RLResource {
-    pub policy_net: Mutex<Option<PolicyNet<TrainBackend>>>,
-    pub optimizer: Mutex<PolicyOptim>,
+    pub inner: Mutex<RLInner>,
     pub device: <AiBackend as Backend>::Device,
     pub data_buffer: VecDeque<StateActionReward>,
     pub writer: SummaryWriter,
@@ -209,14 +221,52 @@ pub fn validate_trajectory(traj: &Trajectory, rl_resource: &mut RLResource) {
         }
     }
 
-    let mut sar_list: Vec<StateActionReward> = Vec::new();
-    let mut discounted_return: f32 = DEALTH_PENALTY as f32;
-    for ((state, action), reward) in traj.states.iter().zip(traj.actions.iter()).zip(traj.rewards.iter()).rev() {
-        let (state, action, reward) = (state.clone(), action.clone(), *reward);
-        let orientation_reward = 0.0;
-        discounted_return = reward as f32 + DISCOUNT_FACTOR * discounted_return;
-        sar_list.push(StateActionReward { state, action, reward: orientation_reward + discounted_return });
+    let t = traj.states.len();
+
+    // Pre-compute flat state vectors for the whole trajectory in one pass.
+    let flat_states: Vec<Vec<f32>> = traj.states.iter().map(state_to_flat_vector).collect();
+
+    // Single batched value-net forward pass to get V(s_t) for all t at once.
+    let values: Vec<f32> = if USE_VALUE_NET {
+        let net = {
+            let guard = rl_resource.inner.lock().unwrap();
+            guard.value_net.as_ref().unwrap().valid()
+        }; // guard dropped; net is an owned RLNet<AiBackend>
+        let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
+        let input = Tensor::<AiBackend, 3>::from_data(
+            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+            &rl_resource.device,
+        );
+        net.forward(input).into_data().into_vec().unwrap()
+    } else {
+        vec![0.0f32; t]
+    };
+
+    // GAE backward sweep.  The death penalty acts as the reward at the terminal step;
+    // bootstrap value beyond the terminal state is 0.
+    let mut gae = 0.0f32;
+    let mut advantages = vec![0.0f32; t];
+    let mut value_targets = vec![0.0f32; t];
+    for i in (0..t).rev() {
+        let r = traj.rewards[i] as f32 + if i == t - 1 { DEALTH_PENALTY as f32 } else { 0.0 };
+        let v_next = if i + 1 < t { values[i + 1] } else { 0.0 };
+        let delta = r + DISCOUNT_FACTOR * v_next - values[i];
+        gae = delta + DISCOUNT_FACTOR * GAE_LAMBDA * gae;
+        advantages[i] = gae;
+        value_targets[i] = gae + values[i];
     }
+
+    let sar_list: Vec<StateActionReward> = flat_states.into_iter()
+        .zip(traj.actions.iter())
+        .zip(advantages)
+        .zip(value_targets)
+        .map(|(((flat_state, action), advantage), value_target)| StateActionReward {
+            flat_state,
+            action: action.clone(),
+            advantage,
+            value_target,
+        })
+        .collect();
 
     rl_resource.data_buffer.extend(sar_list);
     if rl_resource.data_buffer.len() > MAX_TRAJECTORY_LENGTH {
@@ -228,6 +278,10 @@ pub fn validate_trajectory(traj: &Trajectory, rl_resource: &mut RLResource) {
     std::fs::write("trajectory_data.yaml", yaml_string).unwrap();
 
     train_network_steps(rl_resource, DEATH_SGD_STEPS);
+
+    // Log total episode return (sum of per-step rewards + death penalty).
+    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + DEALTH_PENALTY as f32;
+    rl_resource.writer.add_scalar("reward", total_return, rl_resource.step);
 }
 
 fn smallest_by_key<T, K, F>(v: &[T], k: usize, key_fn: F) -> Vec<&T>
@@ -269,32 +323,54 @@ pub fn train_network_steps(rl: &mut RLResource, steps: usize) {
     let mut rng = rand::thread_rng();
 
     for _ in 0..steps {
-        let (states_tensor, returns_tensor, ti, ui, li) = {
+        let (states_tensor, advantage_tensor, value_target_tensor, ti, ui, li) = {
             let batch: Vec<&StateActionReward> = (0..BATCH_SIZE)
                 .map(|_| &rl.data_buffer[rng.gen_range(0..n_data)])
                 .collect();
 
-            let state_data: Vec<f32> = batch.iter().flat_map(|s| {
-                state_to_flat_vector(&s.state)
-            }).collect();
-
-            let return_data: Vec<f32> = batch.iter().map(|s| s.reward).collect();
+            let state_data: Vec<f32>      = batch.iter().flat_map(|s| s.flat_state.iter().cloned()).collect();
+            let advantage_data: Vec<f32>  = batch.iter().map(|s| s.advantage).collect();
+            let value_target_data: Vec<f32> = batch.iter().map(|s| s.value_target).collect();
             let turn_idxs: Vec<i64>   = batch.iter().map(|s| match s.action.turn   { TurnAction::Left  => 0, TurnAction::Right => 1, TurnAction::None => 2 }).collect();
             let thrust_idxs: Vec<i64> = batch.iter().map(|s| match s.action.thrust { ThrustAction::On  => 0, ThrustAction::Off => 1 }).collect();
             let laser_idxs: Vec<i64>  = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => 0, LaserAction::None => 1 }).collect();
 
-            let states  = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,  [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), &rl.device);
-            let returns = Tensor::<TrainBackend, 2>::from_data(TensorData::new(return_data, [BATCH_SIZE, 1]), &rl.device);
+            let states       = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,         [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), &rl.device);
+            let advantages   = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,     [BATCH_SIZE, 1]), &rl.device);
+            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data, [BATCH_SIZE, 1]), &rl.device);
             let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), &rl.device);
             let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), &rl.device);
             let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), &rl.device);
-            (states, returns, ti, ui, li)
+            (states, advantages, value_targets, ti, ui, li)
         }; // batch (data_buffer borrow) dropped here
 
-        // Forward pass + REINFORCE loss (lock policy_net for the duration).
+        // Single lock for the entire step.
+        let mut inner = rl.inner.lock().unwrap();
+
+        // Train value net against pre-computed GAE targets.
+        if USE_VALUE_NET {
+            let value_grads = {
+                let net = inner.value_net.as_ref().unwrap();
+                let values = net.forward(states_tensor.clone());  // [N, 1]
+                let value_loss = (values - value_target_tensor).square().mean();
+
+                if rl.step % 100 == 0 {
+                    let value_loss_val = value_loss.clone().into_scalar().to_f64();
+                    rl.writer.add_scalar("train/value_loss", value_loss_val as f32, rl.step);
+                }
+
+                let raw = value_loss.backward();
+                GradientsParams::from_grads(raw, net)
+            }; // net borrow released here
+
+            let value_net = inner.value_net.take().unwrap();
+            let value_net = inner.value_optim.step(LEARNING_RATE, value_net, value_grads);
+            inner.value_net = Some(value_net);
+        }
+
+        // Forward pass + REINFORCE loss.
         let grads = {
-            let net_guard = rl.policy_net.lock().unwrap();
-            let net = net_guard.as_ref().unwrap();
+            let net = inner.policy_net.as_ref().unwrap();
             let logits = net.forward(states_tensor);                           // [N, 7]
 
             let turn_lps   = log_softmax(logits.clone().narrow(1, 0, 3), 1);  // [N, 3]
@@ -304,25 +380,28 @@ pub fn train_network_steps(rl: &mut RLResource, steps: usize) {
             let log_prob = turn_lps.clone().gather(1, ti)
                 + thrust_lps.clone().gather(1, ui)
                 + laser_lps.clone().gather(1, li);                            // [N, 1]
-            let product: Tensor<TrainBackend, 2> = log_prob * returns_tensor;
-            let entropy = (turn_lps.clone().mul(turn_lps.exp())).sum_dim(1)
-                + thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
-                + laser_lps.clone().mul(laser_lps.exp()).sum_dim(1);          // [N]
-            let loss = product.mean().neg() + ENTROPY_COEFF * entropy.clone().mean().neg();
+            let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
+            let entropy = (-(turn_lps.clone().mul(turn_lps.exp())).sum_dim(1)
+                - thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
+                - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();          // [N]
+            let pure_loss = product.mean().neg();
+            let loss = pure_loss.clone() + ENTROPY_COEFF * entropy.clone().neg();
 
-            let loss_val = loss.clone().into_scalar().to_f64();
-            let entropy_val = entropy.mean().into_scalar().to_f64();
-            rl.writer.add_scalar("train/loss", loss_val as f32, rl.step);
-            rl.writer.add_scalar("train/entropy", entropy_val as f32, rl.step);
+            if rl.step % 100 == 0 {
+                let loss_val = pure_loss.clone().into_scalar().to_f64();
+                let entropy_val = entropy.into_scalar().to_f64();
+                rl.writer.add_scalar("train/loss", loss_val as f32, rl.step);
+                rl.writer.add_scalar("train/entropy", entropy_val as f32, rl.step);
+            }
 
             let raw = loss.backward();
             GradientsParams::from_grads(raw, net)
-        }; // net_guard (lock) released here
+        }; // net borrow released here
 
         // Optimizer step: take model by value, update, store back.
-        let net = rl.policy_net.lock().unwrap().take().unwrap();
-        let net = rl.optimizer.lock().unwrap().step(LEARNING_RATE, net, grads);
-        *rl.policy_net.lock().unwrap() = Some(net);
+        let net = inner.policy_net.take().unwrap();
+        let net = inner.policy_optim.step(LEARNING_RATE, net, grads);
+        inner.policy_net = Some(net);
         rl.step += 1;
     }
 }
@@ -344,8 +423,8 @@ pub fn record_trajectories(
 ) {
     let mut rng = rand::thread_rng();
     let inference_net = {
-        let guard = rl.policy_net.lock().unwrap();
-        guard.as_ref().unwrap().valid()
+        let guard = rl.inner.lock().unwrap();
+        guard.policy_net.as_ref().unwrap().valid()
     };
 
     // Immutable world snapshot collected into Vecs to release the borrow before p0.
@@ -400,7 +479,13 @@ pub fn record_trajectories(
             objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Asteroid });
         }
 
-        let state = ShipState { vel: ship_vel.length(), objects };
+        let closest_objects = smallest_by_key(&objects, NET_NUM_OBJECTS, |o| {
+            let dx = o.pos.x;
+            let dy = o.pos.y;
+            ordered_float::OrderedFloat(dx * dx + dy * dy)
+        }).into_iter().cloned().collect();
+
+        let state = ShipState { vel: ship_vel.length(), objects: closest_objects };
         let flat_state = state_to_flat_vector(&state);
         let reward = 0i32;
 

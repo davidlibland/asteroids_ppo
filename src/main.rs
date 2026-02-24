@@ -20,18 +20,24 @@ use tensorboard_rs::summary_writer::SummaryWriter;
 
 use constants::*;
 use components::*;
-use rl::{AiBackend, PolicyNet, PolicyOptim, RLResource, StateActionReward, TrainBackend};
+use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, StateActionReward, TrainBackend};
 
 fn main() {
     let device: <AiBackend as Backend>::Device = Default::default();
-    let policy_net = PolicyNet::<TrainBackend>::new(&device);
-    let optimizer: PolicyOptim = AdamConfig::new().init();
+    let policy_net = RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM);
+    let value_net = RLNet::<TrainBackend>::new(&device, 1);
+    let policy_optimizer: RLOptim = AdamConfig::new().init();
+    let value_optimizer: RLOptim = AdamConfig::new().init();
 
     fs::create_dir_all(RUN_DIR).ok();
     let log_dir = rl::next_run_dir(RUN_DIR);
     let mut rl_resource = RLResource {
-        policy_net: Mutex::new(Some(policy_net)),
-        optimizer: Mutex::new(optimizer),
+        inner: Mutex::new(RLInner {
+            policy_net: Some(policy_net),
+            value_net: Some(value_net),
+            policy_optim: policy_optimizer,
+            value_optim: value_optimizer,
+        }),
         device,
         data_buffer: VecDeque::with_capacity(MAX_TRAJECTORY_LENGTH),
         writer: SummaryWriter::new(&log_dir),

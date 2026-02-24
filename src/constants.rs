@@ -35,6 +35,7 @@ pub const NET_HIDDEN_DIM: usize = 32;
 pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
 
 // RL constants
+pub const GAE_LAMBDA: f32 = 0.95;
 pub const ENTROPY_COEFF: f32 = 0.01;
 pub const DISCOUNT_FACTOR: f32 = 0.5;
 pub const DEALTH_PENALTY: i32 = -25;
