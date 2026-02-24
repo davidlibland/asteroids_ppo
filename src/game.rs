@@ -23,8 +23,11 @@ pub fn spawn_wave(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     existing_enemies: Query<Entity, With<EnemyShip>>,
+    existing_asteroids: Query<Entity, With<Asteroid>>,
 ) {
-    let count = INITIAL_ASTEROIDS + wave.0;
+    let target_asteroids = (INITIAL_ASTEROIDS + wave.0) as usize;
+    // Clip count to avoid overwhelming the system with too many asteroids in later waves
+    let count = std::cmp::min(MAX_ASTEROIDS.saturating_sub(existing_asteroids.iter().count()), target_asteroids);
     for _ in 0..count {
         spawn_asteroid(
             &mut commands,
@@ -35,7 +38,8 @@ pub fn spawn_wave(
             random_velocity(ASTEROID_LARGE_SPEED),
         );
     }
-    for _ in 0..(INITIAL_ENEMY_SHIPS - existing_enemies.iter().count() as u32) {
+    let enemy_count = (INITIAL_ENEMY_SHIPS as usize).saturating_sub(existing_enemies.iter().count());
+    for _ in 0..enemy_count {
         spawn_enemy_ship(
             &mut commands,
             &mut meshes,

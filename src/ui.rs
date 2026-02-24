@@ -8,7 +8,7 @@ pub fn spawn_hud(commands: &mut Commands) {
             font_size: 24.0,
             ..default()
         },
-        TextColor(Color::WHITE),
+        TextColor(Color::linear_rgb(0.2, 0.2, 1.0)),
         Node {
             position_type: PositionType::Absolute,
             top: Val::Px(10.0),
@@ -17,6 +17,21 @@ pub fn spawn_hud(commands: &mut Commands) {
         },
         ScoreText,
     ));
+    commands.spawn((
+        Text::new("Enemy Score: 0"),
+        TextFont {
+            font_size: 24.0,
+            ..default()
+        },
+        TextColor(Color::linear_rgb(1.0, 0.0, 0.0)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(30.0),
+            left: Val::Px(10.0),
+            ..default()
+        },
+        TotalEnemyScoreText,
+    ));
 
     commands.spawn((
         Text::new("Lives: 5"),
@@ -24,7 +39,7 @@ pub fn spawn_hud(commands: &mut Commands) {
             font_size: 24.0,
             ..default()
         },
-        TextColor(Color::WHITE),
+        TextColor(Color::linear_rgb(0.2, 0.2, 1.0)),
         Node {
             position_type: PositionType::Absolute,
             top: Val::Px(10.0),
@@ -39,6 +54,14 @@ pub fn update_score_ui(score: Res<Score>, mut query: Query<&mut Text, With<Score
     if score.is_changed() {
         for mut text in &mut query {
             **text = format!("Score: {}", score.0);
+        }
+    }
+}
+
+pub fn update_escore_ui(score: Res<TotalEnemyScore>, mut query: Query<&mut Text, With<TotalEnemyScoreText>>) {
+    if score.is_changed() {
+        for mut text in &mut query {
+            **text = format!("Enemy Score: {}", score.0);
         }
     }
 }

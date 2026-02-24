@@ -21,12 +21,20 @@ pub const ASTEROID_LARGE_POINTS: u32 = 100;
 pub const ASTEROID_MEDIUM_POINTS: u32 = 25;
 pub const ASTEROID_SMALL_POINTS: u32 = 5;
 pub const INITIAL_ASTEROIDS: u32 = 4;
+pub const MAX_ASTEROIDS: usize = 25;
 pub const INITIAL_ENEMY_SHIPS: u32 = 4;
 pub const ENEMY_SHIP_POINTS: u32 = 200;
 pub const ENEMY_SHIP_SPEED: f32 = 120.0;
 pub const ENEMY_SHIP_RADIUS: f32 = 15.0;
 pub const ENEMY_FIRE_COOLDOWN_MIN: f32 = 1.5;
 pub const ENEMY_FIRE_COOLDOWN_MAX: f32 = 3.0;
+
+// Pickups
+pub const GOLD_POINTS: u32 = 500;
+pub const PICKUP_RADIUS: f32 = 12.0;
+pub const SMALL_ASTEROID_PICKUP_CHANCE: f32 = 0.3;
+pub const RAPID_FIRE_DURATION: f32 = 8.0;
+pub const RAPID_FIRE_COOLDOWN: f32 = 0.08;
 
 // Policy network architecture dimensions
 pub const NET_NUM_OBJECTS: usize = 1;

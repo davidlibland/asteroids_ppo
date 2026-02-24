@@ -33,6 +33,24 @@ pub fn spawn_enemy_ship(
     ));
 }
 
+/// Ticks down rapid-fire duration on enemies; restores normal cooldown when it expires.
+pub fn enemy_rapid_fire_tick(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut query: Query<(Entity, &mut EnemyRapidFire, &mut EnemyFireCooldown)>,
+) {
+    let dt = time.delta_secs();
+    let mut rng = rand::thread_rng();
+    for (entity, mut rf, mut cooldown) in &mut query {
+        rf.0 -= dt;
+        if rf.0 <= 0.0 {
+            let normal_secs = rng.gen_range(ENEMY_FIRE_COOLDOWN_MIN..ENEMY_FIRE_COOLDOWN_MAX);
+            *cooldown = EnemyFireCooldown(Timer::from_seconds(normal_secs, TimerMode::Repeating));
+            commands.entity(entity).remove::<EnemyRapidFire>();
+        }
+    }
+}
+
 pub fn spawn_enemies(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -105,7 +123,7 @@ pub fn enemy_ship_fire(
                 Velocity(vel),
                 Transform::from_translation(tip).with_rotation(transform.rotation),
                 Sprite {
-                    color: Color::srgb(0.3, 0.8, 1.0), // Cyan, distinct from player yellow
+                    color: Color::srgb(0.3, 1.0, 0.3), // Green, distinct from player yellow
                     custom_size: Some(Vec2::new(3.0, 12.0)),
                     ..default()
                 },

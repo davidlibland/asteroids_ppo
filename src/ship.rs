@@ -27,7 +27,7 @@ pub fn spawn_ship(commands: &mut Commands) {
         PlayerShip,
         Velocity(Vec2::ZERO),
         NeedsShipMesh,
-        ShipColor(Color::WHITE),
+        ShipColor(Color::linear_rgb(0.2, 0.2, 1.0)),
         Transform::from_translation(Vec3::ZERO),
         Visibility::default(),
     ));
@@ -44,7 +44,7 @@ pub fn spawn_ship_with_mesh(
         PlayerShip,
         Velocity(Vec2::ZERO),
         Mesh2d(meshes.add(ship_mesh)),
-        MeshMaterial2d(materials.add(ColorMaterial::from(Color::WHITE))),
+        MeshMaterial2d(materials.add(ColorMaterial::from(Color::linear_rgb(0.2, 0.2, 1.0)))),
         Transform::from_translation(Vec3::ZERO),
     ));
 }

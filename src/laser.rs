@@ -8,13 +8,19 @@ pub fn laser_fire(
     keyboard: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut cooldown: ResMut<LaserCooldown>,
+    rapid_fire: Res<PlayerRapidFire>,
     ship_query: Query<&Transform, With<PlayerShip>>,
     state: Res<State<GameState>>,
 ) {
     cooldown.0.tick(time.delta());
     if *state.get() != GameState::Playing { return; }
     let Ok(ship_transform) = ship_query.get_single() else { return };
-    if keyboard.pressed(KeyCode::Space) && cooldown.0.finished() {
+    let can_fire = if rapid_fire.0 > 0.0 {
+        cooldown.0.elapsed_secs() >= RAPID_FIRE_COOLDOWN
+    } else {
+        cooldown.0.finished()
+    };
+    if keyboard.pressed(KeyCode::Space) && can_fire {
         cooldown.0.reset();
         let forward = ship_transform.rotation * Vec3::Y;
         let tip = ship_transform.translation + forward * 20.0;

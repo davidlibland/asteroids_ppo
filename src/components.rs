@@ -16,6 +16,9 @@ pub enum GameState {
 pub struct Score(pub u32);
 
 #[derive(Resource)]
+pub struct TotalEnemyScore(pub u32);
+
+#[derive(Resource)]
 pub struct Lives(pub u32);
 
 #[derive(Resource)]
@@ -84,6 +87,9 @@ pub struct Asteroid {
 pub struct ScoreText;
 
 #[derive(Component)]
+pub struct TotalEnemyScoreText;
+
+#[derive(Component)]
 pub struct LivesText;
 
 #[derive(Component)]
@@ -93,3 +99,26 @@ pub struct GameOverText;
 /// `materialize_ships` replaces this with a real mesh each frame.
 #[derive(Component)]
 pub struct NeedsShipMesh;
+
+// --- Pickups ---
+
+#[derive(Component)]
+pub struct Gold;
+
+#[derive(Component, Clone, Copy, Debug)]
+pub enum PowerupType {
+    RapidFire,
+}
+
+#[derive(Component)]
+pub struct Powerup {
+    pub kind: PowerupType,
+}
+
+/// Remaining rapid-fire time (seconds) on an enemy ship.
+#[derive(Component)]
+pub struct EnemyRapidFire(pub f32);
+
+/// Remaining rapid-fire time (seconds) for the player.
+#[derive(Resource, Default)]
+pub struct PlayerRapidFire(pub f32);

@@ -8,7 +8,9 @@ use burn::optim::{Adam, GradientsParams, Optimizer};
 use burn::optim::adaptor::OptimizerAdaptor;
 use burn::tensor::{TensorData, activation::log_softmax, activation::silu};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{SyncSender, Receiver};
+use std::time::Duration;
 use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
@@ -18,6 +20,8 @@ use crate::components::{Asteroid, EnemyShip, PlayerShip, Velocity};
 // Constants:
 
 const USE_VALUE_NET: bool = true;
+const USE_PPO_CLIP: bool = true;
+const PPO_EPSILON: f32 = 0.2;
 
 // --- Trajectory Types ---
 
@@ -63,7 +67,7 @@ pub struct Action {
     pub laser: LaserAction,
 }
 
-#[derive(Component, Serialize, Deserialize)]
+#[derive(Component, Clone, Serialize, Deserialize)]
 pub struct Trajectory {
     pub states: Vec<ShipState>,
     pub actions: Vec<Action>,
@@ -79,6 +83,7 @@ pub struct StateActionReward {
     pub action: Action,
     pub advantage: f32,
     pub value_target: f32,
+    pub old_log_prob: f32,
 }
 
 impl Trajectory {
@@ -145,9 +150,7 @@ impl<B: Backend> RLNet<B> {
     }
 }
 
-/// All four non-Sync training objects in one place so a single Mutex satisfies
-/// Bevy's `Resource: Sync` bound.  `Option<_>` on the nets lets us take them
-/// by value for the optimizer step without unsafe code.
+/// The training state owned entirely by the background thread.
 pub struct RLInner {
     pub policy_net: Option<RLNet<TrainBackend>>,
     pub value_net: Option<RLNet<TrainBackend>>,
@@ -155,13 +158,16 @@ pub struct RLInner {
     pub value_optim: RLOptim,
 }
 
+/// Bevy resource.  Slimmed down to only what the game thread needs:
+/// a read-only view of the latest inference weights and a channel to
+/// send completed trajectories to the training thread.
 #[derive(Resource)]
 pub struct RLResource {
-    pub inner: Mutex<RLInner>,
+    /// Latest policy weights in inference mode; updated by training thread.
+    pub inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    /// Non-blocking send: trajectories are dropped if the channel is full.
+    pub traj_tx: SyncSender<Trajectory>,
     pub device: <AiBackend as Backend>::Device,
-    pub data_buffer: VecDeque<StateActionReward>,
-    pub writer: SummaryWriter,
-    pub step: usize,
 }
 
 // --- Helper functions ---
@@ -196,9 +202,9 @@ pub fn softmax_sample(logits: &[f32], rng: &mut impl Rng) -> usize {
     exps.len() - 1
 }
 
-/// Validate trajectory invariants, compute discounted returns, persist to disk,
-/// and run a burst of gradient updates.
-pub fn validate_trajectory(traj: &Trajectory, rl_resource: &mut RLResource) {
+/// Validate trajectory invariants then ship it to the training thread.
+/// Returns immediately; all computation runs in the background.
+pub fn validate_trajectory(traj: &Trajectory, rl: &RLResource) {
     let ns = traj.states.len();
     let na = traj.actions.len();
     let nr = traj.rewards.len();
@@ -221,67 +227,9 @@ pub fn validate_trajectory(traj: &Trajectory, rl_resource: &mut RLResource) {
         }
     }
 
-    let t = traj.states.len();
-
-    // Pre-compute flat state vectors for the whole trajectory in one pass.
-    let flat_states: Vec<Vec<f32>> = traj.states.iter().map(state_to_flat_vector).collect();
-
-    // Single batched value-net forward pass to get V(s_t) for all t at once.
-    let values: Vec<f32> = if USE_VALUE_NET {
-        let net = {
-            let guard = rl_resource.inner.lock().unwrap();
-            guard.value_net.as_ref().unwrap().valid()
-        }; // guard dropped; net is an owned RLNet<AiBackend>
-        let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
-        let input = Tensor::<AiBackend, 3>::from_data(
-            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
-            &rl_resource.device,
-        );
-        net.forward(input).into_data().into_vec().unwrap()
-    } else {
-        vec![0.0f32; t]
-    };
-
-    // GAE backward sweep.  The death penalty acts as the reward at the terminal step;
-    // bootstrap value beyond the terminal state is 0.
-    let mut gae = 0.0f32;
-    let mut advantages = vec![0.0f32; t];
-    let mut value_targets = vec![0.0f32; t];
-    for i in (0..t).rev() {
-        let r = traj.rewards[i] as f32 + if i == t - 1 { DEALTH_PENALTY as f32 } else { 0.0 };
-        let v_next = if i + 1 < t { values[i + 1] } else { 0.0 };
-        let delta = r + DISCOUNT_FACTOR * v_next - values[i];
-        gae = delta + DISCOUNT_FACTOR * GAE_LAMBDA * gae;
-        advantages[i] = gae;
-        value_targets[i] = gae + values[i];
-    }
-
-    let sar_list: Vec<StateActionReward> = flat_states.into_iter()
-        .zip(traj.actions.iter())
-        .zip(advantages)
-        .zip(value_targets)
-        .map(|(((flat_state, action), advantage), value_target)| StateActionReward {
-            flat_state,
-            action: action.clone(),
-            advantage,
-            value_target,
-        })
-        .collect();
-
-    rl_resource.data_buffer.extend(sar_list);
-    if rl_resource.data_buffer.len() > MAX_TRAJECTORY_LENGTH {
-        let drain_len = rl_resource.data_buffer.len() - MAX_TRAJECTORY_LENGTH;
-        rl_resource.data_buffer.drain(..drain_len);
-    }
-
-    let yaml_string = serde_yaml::to_string(&rl_resource.data_buffer).unwrap();
-    std::fs::write("trajectory_data.yaml", yaml_string).unwrap();
-
-    train_network_steps(rl_resource, DEATH_SGD_STEPS);
-
-    // Log total episode return (sum of per-step rewards + death penalty).
-    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + DEALTH_PENALTY as f32;
-    rl_resource.writer.add_scalar("reward", total_return, rl_resource.step);
+    // Non-blocking: if the training thread is busy and the channel is full,
+    // this trajectory is dropped rather than stalling the game thread.
+    rl.traj_tx.try_send(traj.clone()).ok();
 }
 
 fn smallest_by_key<T, K, F>(v: &[T], k: usize, key_fn: F) -> Vec<&T>
@@ -315,60 +263,170 @@ pub fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
         .collect()
 }
 
-/// Run `steps` REINFORCE gradient updates, each on a randomly sampled mini-batch.
-/// Loss = -mean(log π(a|s) · G) summed across the three independent action heads.
-pub fn train_network_steps(rl: &mut RLResource, steps: usize) {
-    if rl.data_buffer.len() < BATCH_SIZE { return; }
-    let n_data = rl.data_buffer.len();
+// --- Training thread internals ---
+
+/// GAE computation + buffer update.  Runs on the training thread.
+fn process_trajectory_on_thread(
+    traj: &Trajectory,
+    inner: &RLInner,
+    data_buffer: &mut VecDeque<StateActionReward>,
+    device: &<AiBackend as Backend>::Device,
+    writer: &mut SummaryWriter,
+    step: usize,
+) {
+    let t = traj.states.len();
+    if t == 0 { return; }
+
+    let flat_states: Vec<Vec<f32>> = traj.states.iter().map(state_to_flat_vector).collect();
+
+    // Single batched value-net forward pass over the whole trajectory.
+    let values: Vec<f32> = if USE_VALUE_NET {
+        let net = inner.value_net.as_ref().unwrap().valid();
+        let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
+        let input = Tensor::<AiBackend, 3>::from_data(
+            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+            device,
+        );
+        net.forward(input).into_data().into_vec().unwrap()
+    } else {
+        vec![0.0f32; t]
+    };
+
+    // GAE backward sweep.
+    let mut gae = 0.0f32;
+    let mut advantages = vec![0.0f32; t];
+    let mut value_targets = vec![0.0f32; t];
+    for i in (0..t).rev() {
+        let r = traj.rewards[i] as f32 + if i == t - 1 { DEALTH_PENALTY as f32 } else { 0.0 };
+        let v_next = if i + 1 < t { values[i + 1] } else { 0.0 };
+        let delta = r + DISCOUNT_FACTOR * v_next - values[i];
+        gae = delta + DISCOUNT_FACTOR * GAE_LAMBDA * gae;
+        advantages[i] = gae;
+        value_targets[i] = gae + values[i];
+    }
+
+    // Compute the current policy's action probabilities for this trajectory, to use as the "old policy" in PPO.
+    let old_log_probs: Vec<f32> = if USE_PPO_CLIP {
+        let net = inner.policy_net.as_ref().unwrap().valid();
+        let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
+        let input = Tensor::<AiBackend, 3>::from_data(
+            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+            device,
+        );
+        let ti = Tensor::<AiBackend, 2, Int>::from_data(
+            TensorData::new(traj.actions.iter().map(|a| match a.turn {
+                TurnAction::Left => 0,
+                TurnAction::Right => 1,
+                TurnAction::None => 2,
+            }).collect(), [t, 1]), device);
+        let ui = Tensor::<AiBackend, 2, Int>::from_data(
+            TensorData::new(traj.actions.iter().map(|a| match a.thrust {
+                ThrustAction::On => 0,
+                ThrustAction::Off => 1,
+            }).collect(), [t, 1]), device);
+        let li = Tensor::<AiBackend, 2, Int>::from_data(
+            TensorData::new(traj.actions.iter().map(|a| match a.laser {
+                LaserAction::Fire => 0,
+                LaserAction::None => 1,
+            }).collect(), [t, 1]), device);
+        let logits = net.forward(input);
+        let turn_lps   = log_softmax(logits.clone().narrow(1, 0, 3), 1);
+        let thrust_lps = log_softmax(logits.clone().narrow(1, 3, 2), 1);
+        let laser_lps  = log_softmax(logits.narrow(1, 5, 2), 1);
+        let log_probs = turn_lps.clone().gather(1, ti)
+                + thrust_lps.clone().gather(1, ui)
+                + laser_lps.clone().gather(1, li);
+        log_probs.into_data().into_vec().unwrap()
+    } else {
+        vec![0.0f32; t]
+    };
+
+    let sar_list: Vec<StateActionReward> = flat_states.into_iter()
+        .zip(traj.actions.iter())
+        .zip(advantages)
+        .zip(value_targets)
+        .zip(old_log_probs)
+        .map(|((((flat_state, action), advantage), value_target), old_log_prob)| StateActionReward {
+            flat_state,
+            action: action.clone(),
+            advantage,
+            value_target,
+            old_log_prob,
+        })
+        .collect();
+
+    data_buffer.extend(sar_list);
+    if data_buffer.len() > MAX_TRAJECTORY_LENGTH {
+        let drain_len = data_buffer.len() - MAX_TRAJECTORY_LENGTH;
+        data_buffer.drain(..drain_len);
+    }
+
+    let yaml_string = serde_yaml::to_string(data_buffer).unwrap();
+    std::fs::write("trajectory_data.yaml", yaml_string).unwrap();
+
+    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + DEALTH_PENALTY as f32;
+    writer.add_scalar("reward", total_return, step);
+}
+
+/// Run `n_steps` gradient updates.  Runs on the training thread with direct
+/// (mutex-free) access to nets and buffer.
+fn train_steps_on_thread(
+    inner: &mut RLInner,
+    data_buffer: &VecDeque<StateActionReward>,
+    device: &<AiBackend as Backend>::Device,
+    writer: &mut SummaryWriter,
+    step: &mut usize,
+    n_steps: usize,
+) {
+    if data_buffer.len() < BATCH_SIZE { return; }
+    let n_data = data_buffer.len();
     let mut rng = rand::thread_rng();
 
-    for _ in 0..steps {
-        let (states_tensor, advantage_tensor, value_target_tensor, ti, ui, li) = {
+    for _ in 0..n_steps {
+        let (states_tensor, advantage_tensor, value_target_tensor, old_log_probs, ti, ui, li) = {
             let batch: Vec<&StateActionReward> = (0..BATCH_SIZE)
-                .map(|_| &rl.data_buffer[rng.gen_range(0..n_data)])
+                .map(|_| &data_buffer[rng.gen_range(0..n_data)])
                 .collect();
 
-            let state_data: Vec<f32>      = batch.iter().flat_map(|s| s.flat_state.iter().cloned()).collect();
-            let advantage_data: Vec<f32>  = batch.iter().map(|s| s.advantage).collect();
+            let state_data: Vec<f32>        = batch.iter().flat_map(|s| s.flat_state.iter().cloned()).collect();
+            let advantage_data: Vec<f32>    = batch.iter().map(|s| s.advantage).collect();
             let value_target_data: Vec<f32> = batch.iter().map(|s| s.value_target).collect();
+            let old_log_prob_data: Vec<f32> = batch.iter().map(|s| s.old_log_prob).collect();
             let turn_idxs: Vec<i64>   = batch.iter().map(|s| match s.action.turn   { TurnAction::Left  => 0, TurnAction::Right => 1, TurnAction::None => 2 }).collect();
             let thrust_idxs: Vec<i64> = batch.iter().map(|s| match s.action.thrust { ThrustAction::On  => 0, ThrustAction::Off => 1 }).collect();
             let laser_idxs: Vec<i64>  = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => 0, LaserAction::None => 1 }).collect();
 
-            let states       = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,         [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), &rl.device);
-            let advantages   = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,     [BATCH_SIZE, 1]), &rl.device);
-            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data, [BATCH_SIZE, 1]), &rl.device);
-            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), &rl.device);
-            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), &rl.device);
-            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), &rl.device);
-            (states, advantages, value_targets, ti, ui, li)
-        }; // batch (data_buffer borrow) dropped here
+            let states        = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,          [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), device);
+            let advantages    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,      [BATCH_SIZE, 1]), device);
+            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data,   [BATCH_SIZE, 1]), device);
+            let old_log_probs    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(old_log_prob_data,      [BATCH_SIZE, 1]), device);
+            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), device);
+            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), device);
+            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), device);
+            (states, advantages, value_targets, old_log_probs, ti, ui, li)
+        };
 
-        // Single lock for the entire step.
-        let mut inner = rl.inner.lock().unwrap();
-
-        // Train value net against pre-computed GAE targets.
+        // Value net: train against pre-computed GAE targets.
         if USE_VALUE_NET {
             let value_grads = {
                 let net = inner.value_net.as_ref().unwrap();
-                let values = net.forward(states_tensor.clone());  // [N, 1]
+                let values = net.forward(states_tensor.clone());
                 let value_loss = (values - value_target_tensor).square().mean();
 
-                if rl.step % 100 == 0 {
-                    let value_loss_val = value_loss.clone().into_scalar().to_f64();
-                    rl.writer.add_scalar("train/value_loss", value_loss_val as f32, rl.step);
+                if *step % 100 == 0 {
+                    let v = value_loss.clone().into_scalar().to_f64();
+                    writer.add_scalar("train/value_loss", v as f32, *step);
                 }
 
                 let raw = value_loss.backward();
                 GradientsParams::from_grads(raw, net)
-            }; // net borrow released here
-
+            };
             let value_net = inner.value_net.take().unwrap();
             let value_net = inner.value_optim.step(LEARNING_RATE, value_net, value_grads);
             inner.value_net = Some(value_net);
         }
 
-        // Forward pass + REINFORCE loss.
+        // Policy net: REINFORCE loss with GAE advantage.
         let grads = {
             let net = inner.policy_net.as_ref().unwrap();
             let logits = net.forward(states_tensor);                           // [N, 7]
@@ -379,38 +437,86 @@ pub fn train_network_steps(rl: &mut RLResource, steps: usize) {
 
             let log_prob = turn_lps.clone().gather(1, ti)
                 + thrust_lps.clone().gather(1, ui)
-                + laser_lps.clone().gather(1, li);                            // [N, 1]
-            let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
+                + laser_lps.clone().gather(1, li);
             let entropy = (-(turn_lps.clone().mul(turn_lps.exp())).sum_dim(1)
                 - thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
-                - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();          // [N]
-            let pure_loss = product.mean().neg();
+                - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();
+            let pure_loss = if USE_PPO_CLIP {
+                let ratio = (log_prob - old_log_probs).exp();
+                let clipped_ratio = ratio.clamp(1.0-PPO_EPSILON, 1.0+PPO_EPSILON);
+                let clipped_product = clipped_ratio * advantage_tensor;
+                clipped_product.mean().neg()
+            } else {
+                let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
+                product.mean().neg()
+            };
             let loss = pure_loss.clone() + ENTROPY_COEFF * entropy.clone().neg();
 
-            if rl.step % 100 == 0 {
+            if *step % 100 == 0 {
                 let loss_val = pure_loss.clone().into_scalar().to_f64();
                 let entropy_val = entropy.into_scalar().to_f64();
-                rl.writer.add_scalar("train/loss", loss_val as f32, rl.step);
-                rl.writer.add_scalar("train/entropy", entropy_val as f32, rl.step);
+                writer.add_scalar("train/loss", loss_val as f32, *step);
+                writer.add_scalar("train/entropy", entropy_val as f32, *step);
             }
 
             let raw = loss.backward();
             GradientsParams::from_grads(raw, net)
-        }; // net borrow released here
+        };
 
-        // Optimizer step: take model by value, update, store back.
         let net = inner.policy_net.take().unwrap();
         let net = inner.policy_optim.step(LEARNING_RATE, net, grads);
         inner.policy_net = Some(net);
-        rl.step += 1;
+        *step += 1;
     }
 }
 
-// --- Bevy Systems ---
+/// Spawn the background training thread.  Returns a join handle (can be ignored).
+/// The thread owns `inner`, `data_buffer`, logging, and pushes weight updates to
+/// `inference_policy` so the game thread always has fresh weights.
+pub fn spawn_training_thread(
+    inner: RLInner,
+    data_buffer: VecDeque<StateActionReward>,
+    traj_rx: Receiver<Trajectory>,
+    inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    log_dir: String,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut inner = inner;
+        let mut data_buffer = data_buffer;
+        let mut writer = SummaryWriter::new(&log_dir);
+        let mut step = 0usize;
+        let device: <AiBackend as Backend>::Device = Default::default();
 
-pub fn train_policy_frame(mut rl: ResMut<RLResource>) {
-    train_network_steps(&mut *rl, FRAME_SGD_STEPS);
+        loop {
+            // Block up to one frame waiting for a new trajectory.
+            match traj_rx.recv_timeout(Duration::from_millis(16)) {
+                Ok(traj) => {
+                    process_trajectory_on_thread(
+                        &traj, &inner, &mut data_buffer, &device, &mut writer, step,
+                    );
+                    train_steps_on_thread(
+                        &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
+                        DEATH_SGD_STEPS,
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            // Steady-state: keep training as long as buffer is warm.
+            train_steps_on_thread(
+                &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
+                FRAME_SGD_STEPS,
+            );
+
+            // Push fresh inference weights after each loop iteration.
+            let updated = inner.policy_net.as_ref().unwrap().valid();
+            *inference_policy.lock().unwrap() = updated;
+        }
+    })
 }
+
+// --- Bevy Systems ---
 
 pub fn record_trajectories(
     rl: Res<RLResource>,
@@ -422,10 +528,8 @@ pub fn record_trajectories(
     asteroid_query: Query<(&Transform, &Velocity), With<Asteroid>>,
 ) {
     let mut rng = rand::thread_rng();
-    let inference_net = {
-        let guard = rl.inner.lock().unwrap();
-        guard.policy_net.as_ref().unwrap().valid()
-    };
+    // Clone the inference net once per frame (small model, fast clone).
+    let inference_net: RLNet<AiBackend> = rl.inference_policy.lock().unwrap().clone();
 
     // Immutable world snapshot collected into Vecs to release the borrow before p0.
     let enemy_ships: Vec<(Entity, Vec2, Vec2)> = param_set.p1()

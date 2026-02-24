@@ -4,6 +4,7 @@ use crate::components::*;
 use crate::utils::random_velocity;
 use crate::rl::{RLResource, Trajectory, validate_trajectory};
 use crate::asteroid::spawn_asteroid;
+use crate::pickup::maybe_spawn_pickup;
 
 fn rotate_vec2(v: Vec2, angle: f32) -> Vec2 {
     let (s, c) = angle.sin_cos();
@@ -16,10 +17,12 @@ pub fn laser_asteroid_collision(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut score: ResMut<Score>,
+    mut tot_enemy_score: ResMut<TotalEnemyScore>,
     laser_query: Query<(Entity, &Transform, &Laser)>,
     asteroid_query: Query<(Entity, &Transform, &Asteroid)>,
     mut owner_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
 ) {
+    let n_asteroids = asteroid_query.iter().count();
     for (laser_entity, laser_tf, laser) in &laser_query {
         let lpos = laser_tf.translation.truncate();
         for (ast_entity, ast_tf, asteroid) in &asteroid_query {
@@ -31,26 +34,37 @@ pub fn laser_asteroid_collision(
                 let points = match asteroid.size {
                     AsteroidSize::Large => {
                         commands.entity(ast_entity).despawn();
-                        for i in 0..2 {
-                            let angle = (i as f32) * std::f32::consts::PI;
-                            let v = rotate_vec2(vel_base, angle) * ASTEROID_MEDIUM_SPEED;
-                            spawn_asteroid(&mut commands, &mut meshes, &mut materials,
-                                AsteroidSize::Medium, pos, v);
+                        // Spawn 2 medium asteroids with diverging velocities
+                        // If we don't have more than MAX_ASTEROIDS capacity, otherwise just 
+                        // despawn without splitting to avoid overwhelming the system.
+                        if n_asteroids + 1 < MAX_ASTEROIDS {
+                            for i in 0..2 {
+                                let angle = (i as f32) * std::f32::consts::PI;
+                                let v = rotate_vec2(vel_base, angle) * ASTEROID_MEDIUM_SPEED;
+                                spawn_asteroid(&mut commands, &mut meshes, &mut materials,
+                                    AsteroidSize::Medium, pos, v);
+                            }
                         }
                         ASTEROID_LARGE_POINTS
                     }
                     AsteroidSize::Medium => {
                         commands.entity(ast_entity).despawn();
-                        for i in 0..3 {
-                            let angle = (i as f32 / 3.0) * std::f32::consts::TAU;
-                            let v = rotate_vec2(vel_base, angle) * ASTEROID_SMALL_SPEED;
-                            spawn_asteroid(&mut commands, &mut meshes, &mut materials,
-                                AsteroidSize::Small, pos, v);
+                        // Spawn 3 small asteroids with diverging velocities
+                        // If we don't have more than MAX_ASTEROIDS capacity, otherwise just 
+                        // despawn without splitting to avoid overwhelming the system.
+                        if n_asteroids + 2 < MAX_ASTEROIDS {
+                            for i in 0..3 {
+                                let angle = (i as f32 / 3.0) * std::f32::consts::TAU;
+                                let v = rotate_vec2(vel_base, angle) * ASTEROID_SMALL_SPEED;
+                                spawn_asteroid(&mut commands, &mut meshes, &mut materials,
+                                    AsteroidSize::Small, pos, v);
+                            }
                         }
                         ASTEROID_MEDIUM_POINTS
                     }
                     AsteroidSize::Small => {
                         commands.entity(ast_entity).despawn();
+                        maybe_spawn_pickup(&mut commands, &mut meshes, &mut materials, pos, vel_base * 15.0);
                         ASTEROID_SMALL_POINTS
                     }
                 };
@@ -63,6 +77,7 @@ pub fn laser_asteroid_collision(
                         // Enemy laser: credit the firing ship's score and trajectory
                         if let Ok((mut escore, mut traj)) = owner_query.get_mut(owner_entity) {
                             escore.0 += points;
+                            tot_enemy_score.0 += points;
                             if fired_at_step < traj.rewards.len() {
                                 traj.rewards[fired_at_step] += points as i32;
                             }
@@ -79,7 +94,7 @@ pub fn laser_asteroid_collision(
 pub fn laser_enemy_ship_collision(
     mut commands: Commands,
     mut score: ResMut<Score>,
-    mut rl_resource: ResMut<RLResource>,
+    rl_resource: Res<RLResource>,
     laser_query: Query<(Entity, &Transform, &Laser)>,
     enemy_query: Query<(Entity, &Transform, &Trajectory), With<EnemyShip>>,
 ) {
@@ -90,7 +105,7 @@ pub fn laser_enemy_ship_collision(
             let epos = enemy_tf.translation.truncate();
             if lpos.distance(epos) < ENEMY_SHIP_RADIUS {
                 commands.entity(laser_entity).despawn();
-                validate_trajectory(trajectory, &mut *rl_resource);
+                validate_trajectory(trajectory, &rl_resource);
                 commands.entity(enemy_entity).despawn();
                 score.0 += ENEMY_SHIP_POINTS;
                 break;
@@ -103,6 +118,7 @@ pub fn laser_enemy_ship_collision(
 pub fn laser_player_ship_collision(
     mut commands: Commands,
     state: Res<State<GameState>>,
+    mut tot_enemy_score: ResMut<TotalEnemyScore>,
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
@@ -121,6 +137,7 @@ pub fn laser_player_ship_collision(
             let (owner_entity, fired_at_step) = laser.owner.unwrap();
             if let Ok((mut escore, mut traj)) = owner_query.get_mut(owner_entity) {
                 escore.0 += ENEMY_SHIP_POINTS;
+                tot_enemy_score.0 += ENEMY_SHIP_POINTS;
                 if fired_at_step < traj.rewards.len() {
                     traj.rewards[fired_at_step] += ENEMY_SHIP_POINTS as i32;
                 }
@@ -145,7 +162,7 @@ pub fn ship_asteroid_collision(
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
-    mut rl_resource: ResMut<RLResource>,
+    rl_resource: Res<RLResource>,
     ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&Trajectory>), (With<Ship>, Without<NeedsShipMesh>)>,
     asteroid_query: Query<(&Transform, &Asteroid)>,
 ) {
@@ -167,7 +184,7 @@ pub fn ship_asteroid_collision(
                     return;
                 } else {
                     if let Some(traj) = traj {
-                        validate_trajectory(traj, &mut *rl_resource);
+                        validate_trajectory(traj, &rl_resource);
                     }
                     commands.entity(entity).despawn();
                     break;
