@@ -1,1 +1,4 @@
 /target
+/astroids_rl_logs
+trajectory.*
+trajectory_data.*
