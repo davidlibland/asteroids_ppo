@@ -1,4 +1,4 @@
 /target
-/astroids_rl_logs
+/asteroids_rl_logs/**/*
 trajectory.*
 trajectory_data.*
