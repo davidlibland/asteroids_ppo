@@ -1,11 +1,19 @@
 use bevy::prelude::*;
 use rand::Rng;
-use serde::Serialize;
-use burn::{prelude::*, nn::{Linear, LinearConfig, Relu}, backend::NdArray};
-use std::sync::{Arc, Mutex};
+use serde::{Deserialize, Serialize};
+use burn::{prelude::*, nn::{Linear, LinearConfig, Relu}, backend::{NdArray, Autodiff}};
+use burn::module::AutodiffModule;
+use burn::module::Initializer;
+use burn::optim::{Adam, AdamConfig, GradientsParams, Optimizer};
+use burn::optim::adaptor::OptimizerAdaptor;
+use burn::tensor::{TensorData, activation::log_softmax};
+use std::{collections::VecDeque};
+use std::sync::Mutex;
+use tensorboard_rs::summary_writer::SummaryWriter;
+use std::fs;
 
-const WINDOW_WIDTH: f32 = 900.0;
-const WINDOW_HEIGHT: f32 = 700.0;
+const WINDOW_WIDTH: f32 = 1200.0;
+const WINDOW_HEIGHT: f32 = 800.0;
 const SHIP_ROTATION_SPEED: f32 = 3.0;
 const SHIP_THRUST: f32 = 200.0;
 const SHIP_DRAG: f32 = 0.98;
@@ -14,19 +22,20 @@ const LASER_SPEED: f32 = 500.0;
 const LASER_LIFETIME: f32 = 1.2;
 const LASER_COOLDOWN: f32 = 0.25;
 const RESPAWN_DELAY: f32 = 2.0;
+const NUM_LIVES: u32 = 30;
 
 // Asteroid sizes
 const ASTEROID_LARGE_RADIUS: f32 = 45.0;
 const ASTEROID_MEDIUM_RADIUS: f32 = 22.0;
 const ASTEROID_SMALL_RADIUS: f32 = 10.0;
-const ASTEROID_LARGE_SPEED: f32 = 60.0;
-const ASTEROID_MEDIUM_SPEED: f32 = 110.0;
-const ASTEROID_SMALL_SPEED: f32 = 170.0;
+const ASTEROID_LARGE_SPEED: f32 = 0.0; //60.0;
+const ASTEROID_MEDIUM_SPEED: f32 = 5.0; //110.0;
+const ASTEROID_SMALL_SPEED: f32 = 10.0; //170.0;
 const ASTEROID_LARGE_POINTS: u32 = 100;
 const ASTEROID_MEDIUM_POINTS: u32 = 25;
 const ASTEROID_SMALL_POINTS: u32 = 5;
 const INITIAL_ASTEROIDS: u32 = 4;
-const INITIAL_ENEMY_SHIPS: u32 = 2;
+const INITIAL_ENEMY_SHIPS: u32 = 4;
 const ENEMY_SHIP_POINTS: u32 = 200;
 const ENEMY_SHIP_SPEED: f32 = 120.0;
 const ENEMY_SHIP_RADIUS: f32 = 15.0;
@@ -34,16 +43,63 @@ const ENEMY_FIRE_COOLDOWN_MIN: f32 = 1.5;
 const ENEMY_FIRE_COOLDOWN_MAX: f32 = 3.0;
 
 // Policy network architecture dimensions
-const POLICY_INPUT_DIM: usize = 1;   // ship speed (scalar); expand later
-const POLICY_HIDDEN_DIM: usize = 32;
+const NET_NUM_OBJECTS: usize = 1; // Number of nearby objects (asteroids + enemy ships) to consider in policy input; expand later
+const NET_INPUT_DIM: usize = 7;   // Each object represented by (vel, pos.x, pos.y, vel.x, vel.y, kind_onehot[2]); for simplicity we encode ship speed as an additional feature on each object, even though it's redundant, to give the network easier access to that important info.
+const NET_HIDDEN_DIM: usize = 32;
 const POLICY_OUTPUT_DIM: usize = 7;  // 3 (turn) + 2 (thrust) + 2 (laser)
 
+// RL constants:
+const ENTROPY_COEFF: f32 = 0.01; // Coefficient for entropy regularization in the loss function to encourage exploration
+const DISCOUNT_FACTOR: f32 = 0.5;
+const DEALTH_PENALTY: i32 = -25;
+const MAX_TRAJECTORY_LENGTH: usize = 1000; // Safety cap to prevent infinite trajectories
+const FRAME_SGD_STEPS: usize = 16;
+const DEATH_SGD_STEPS: usize = 128;
+const LEARNING_RATE: f64 = 1e-3;
+const BATCH_SIZE: usize = 512;
+const RUN_DIR: &str = "asteroids_rl_logs";
+
+fn next_run_dir(base: &str) -> String {
+    let max = fs::read_dir(base)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter_map(|name| name.strip_prefix("run_")?.parse::<u32>().ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    format!("{}/run_{:03}", base, max + 1)
+}
+
 fn main() {
-    let ai_device: <AiBackend as Backend>::Device = Default::default();
-    let policy_resource = PolicyResource {
-        net: Arc::new(Mutex::new(PolicyNet::<AiBackend>::new(&ai_device))),
-        device: ai_device,
+    let device: <AiBackend as Backend>::Device = Default::default();
+    let policy_net = PolicyNet::<TrainBackend>::new(&device);
+    let optimizer: PolicyOptim = AdamConfig::new().init();
+
+    fs::create_dir_all(RUN_DIR).ok();
+    let log_dir = next_run_dir(RUN_DIR);
+    let mut rl_resource = RLResource {
+        policy_net: Mutex::new(Some(policy_net)),
+        optimizer: Mutex::new(optimizer),
+        device,
+        data_buffer: VecDeque::with_capacity(MAX_TRAJECTORY_LENGTH),
+        writer: SummaryWriter::new(&log_dir),
+        step: 0,
     };
+
+    // load the data buffer with existing trajectories from disk, if any, so we have some data to train on from the start
+    if let Ok(raw) = std::fs::read_to_string("trajectory_data.yaml") {
+        let traj_list: Vec<StateActionReward> = serde_yaml::from_str(&raw).expect("trajectory deserialization failed");
+        rl_resource.data_buffer.extend(traj_list);
+    }
+    // Ensure we don't exceed our cap on trajectory length
+    if rl_resource.data_buffer.len() > MAX_TRAJECTORY_LENGTH {
+        // Remove excess elements from the front
+        let drain_len = rl_resource.data_buffer.len() - MAX_TRAJECTORY_LENGTH;
+        rl_resource.data_buffer.drain(..drain_len);
+    }
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -57,11 +113,11 @@ fn main() {
         }))
         .init_state::<GameState>()
         .insert_resource(Score(0))
-        .insert_resource(Lives(5))
+        .insert_resource(Lives(NUM_LIVES))
         .insert_resource(WaveCount(0))
         .insert_resource(RespawnTimer(Timer::from_seconds(RESPAWN_DELAY, TimerMode::Once)))
         .insert_resource(LaserCooldown(Timer::from_seconds(LASER_COOLDOWN, TimerMode::Once)))
-        .insert_resource(policy_resource)
+        .insert_resource(rl_resource)
         .add_systems(Startup, setup)
         .add_systems(OnEnter(GameState::Playing), spawn_wave)
         .add_systems(OnEnter(GameState::Dead), on_player_death)
@@ -83,6 +139,7 @@ fn main() {
                 enemy_ship_fire,
                 enemy_laser_move,
                 enemy_laser_lifetime,
+                spawn_enemies,
             )
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
         )
@@ -100,15 +157,26 @@ fn main() {
                 update_score_ui,
                 update_lives_ui,
                 check_wave_clear,
-                game_over_input,
             )
+                .after(laser_lifetime)
+                .after(enemy_laser_lifetime)
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
+        )
+        .add_systems(
+            Update,
+            game_over_input.run_if(in_state(GameState::GameOver)),
         )
         .add_systems(
             Update,
             record_trajectories
                 .after(enemy_laser_asteroid_collision)
                 .after(enemy_laser_player_ship_collision)
+                .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
+        )
+        .add_systems(
+            Update,
+            train_policy_frame
+                .after(record_trajectories)
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
         )
         .run();
@@ -162,6 +230,9 @@ struct EnemyFireCooldown(Timer);
 struct EnemyLaser {
     lifetime: f32,
     owner: Entity,
+    /// Index into `owner`'s Trajectory at which the laser was fired.
+    /// Rewards from this laser's hits are assigned retroactively to this step.
+    fired_at_step: usize,
 }
 
 #[derive(Component)]
@@ -197,21 +268,21 @@ struct GameOverText;
 // --- Trajectory Types ---
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum SpaceObjectKind {
     Ship,
     Asteroid,
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ShipState {
  vel: f32, // The absolute velocity
  objects: Vec<SpaceObject>
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct SpaceObject {
   pos: Vec2,
   vel: Vec2,
@@ -219,33 +290,40 @@ struct SpaceObject {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum TurnAction { Left, Right, None }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum ThrustAction { On, Off }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum LaserAction { Fire, None }
 
 #[allow(dead_code)]
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Action {
     turn: TurnAction,
     thrust: ThrustAction,
     laser: LaserAction,
 }
 
-#[derive(Component, Serialize)]
+#[derive(Component, Serialize, Deserialize)]
 struct Trajectory {
     states: Vec<ShipState>,
     actions: Vec<Action>,
+    /// Per-step rewards.  Initialised to 0; retroactively incremented when a
+    /// laser fired at that step later destroys something.
     rewards: Vec<i32>,
-    /// Internal baseline; not part of the serialized trajectory.
-    #[serde(skip)]
-    prev_score: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize)]
+struct StateActionReward {
+    state: ShipState,
+    action: Action,
+    reward: f32,
 }
 
 impl Trajectory {
@@ -254,7 +332,6 @@ impl Trajectory {
             states: Vec::new(),
             actions: Vec::new(),
             rewards: Vec::new(),
-            prev_score: 0,
         }
     }
 }
@@ -263,39 +340,64 @@ impl Trajectory {
 
 /// The NdArray CPU backend used for all policy inference.
 type AiBackend = NdArray;
+/// Autodiff wrapper around AiBackend; used during training.
+type TrainBackend = Autodiff<AiBackend>;
+/// Concrete optimizer type for the policy network.
+type PolicyOptim = OptimizerAdaptor<Adam, PolicyNet<TrainBackend>, TrainBackend>;
 
 /// Dummy two-layer policy network.  All AI ships share one instance.
 /// Input  : ship speed (1 scalar); output: 7 logits (3 turn + 2 thrust + 2 laser).
 #[derive(Module, Debug)]
 struct PolicyNet<B: Backend> {
-    fc1: Linear<B>,
-    activation: Relu,
-    fc2: Linear<B>,
+    efc1: Linear<B>,
+    activation1: Relu,
+    efc2: Linear<B>,
+    activation2: Relu,
+    dfc1: Linear<B>,
+    activation3: Relu,
+    dfc2: Linear<B>,
 }
 
 impl<B: Backend> PolicyNet<B> {
     fn new(device: &B::Device) -> Self {
         Self {
-            fc1: LinearConfig::new(POLICY_INPUT_DIM, POLICY_HIDDEN_DIM).init(device),
-            activation: Relu::new(),
-            fc2: LinearConfig::new(POLICY_HIDDEN_DIM, POLICY_OUTPUT_DIM).init(device),
+            efc1: LinearConfig::new(NET_INPUT_DIM, NET_HIDDEN_DIM).init(device),
+            activation1: Relu::new(),
+            efc2: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
+            activation2: Relu::new(),
+            dfc1: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
+            activation3: Relu::new(),
+            dfc2: LinearConfig::new(NET_HIDDEN_DIM, POLICY_OUTPUT_DIM).with_initializer(Initializer::Zeros).init(device),
         }
     }
 
-    fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
-        let x = self.fc1.forward(x);
-        let x = self.activation.forward(x);
-        self.fc2.forward(x)
+    fn forward(&self, xs: Tensor<B, 3>) -> Tensor<B, 2> {
+        let xs: Tensor<B, 3> = self.efc1.forward(xs);
+        let xs = self.activation1.forward(xs);
+        let xs = self.efc2.forward(xs);
+        let xs = self.activation2.forward(xs);
+        // Take the maximum over xs to get a single [B, H] tensor
+        let x: Tensor<B, 2> = xs.max_dim(1).squeeze_dim(1);
+        let x = self.dfc1.forward(x);
+        let x = self.activation3.forward(x);
+        let x = self.dfc2.forward(x);
+        x
     }
 }
 
-/// Bevy resource holding the shared policy network.
-/// `Arc<Mutex<>>` lets both inference (`record_trajectories`) and future
-/// training (`validate_trajectory`) access it safely from any system.
+/// Bevy resource holding the shared policy network and optimizer.
+/// `PolicyNet<TrainBackend>` and `PolicyOptim` are not `Sync` (burn's autodiff
+/// tensors use `OnceCell` internally), so we wrap them in `Mutex` to satisfy
+/// Bevy's `Resource: Sync` bound.  The mutexes are never actually contended
+/// since Bevy serialises `Res`/`ResMut` access at the scheduler level.
 #[derive(Resource)]
-struct PolicyResource {
-    net: Arc<Mutex<PolicyNet<AiBackend>>>,
+struct RLResource {
+    policy_net: Mutex<Option<PolicyNet<TrainBackend>>>,
+    optimizer: Mutex<PolicyOptim>,
     device: <AiBackend as Backend>::Device,
+    data_buffer: VecDeque<StateActionReward>,
+    writer: SummaryWriter,
+    step: usize,
 }
 
 /// Sample an index from a slice of raw logits using the softmax distribution.
@@ -316,7 +418,7 @@ fn softmax_sample(logits: &[f32], rng: &mut impl Rng) -> usize {
 
 /// Validate list-length invariants, write to disk, and (in the future) run a
 /// training step.  `_policy` is unused now but will be needed for training.
-fn validate_trajectory(traj: &Trajectory, _policy: &PolicyResource) {
+fn validate_trajectory(traj: &Trajectory, rl_resource: &mut RLResource) {
     let ns = traj.states.len();
     let na = traj.actions.len();
     let nr = traj.rewards.len();
@@ -328,32 +430,163 @@ fn validate_trajectory(traj: &Trajectory, _policy: &PolicyResource) {
         ns, nr,
         "Trajectory invariant violated on death: states.len()={ns} != rewards.len()={nr}"
     );
+    // Check that rewards only occur at steps where a laser was fired.
+    for (i, (action, reward)) in traj.actions.iter().zip(&traj.rewards).enumerate() {
+        if *reward != 0 {
+            match action.laser {
+                LaserAction::Fire => {},
+                _ => panic!(
+                    "Trajectory invariant violated on death: reward at step {i} without laser fire"
+                ),
+            }
+        }
+    }
+    
+    // Reshape these to form a list of StateActionReward for potential future use in training.
+    let mut sar_list: Vec<StateActionReward> = Vec::new();
+    // Iterate through states, actions, rewards together in reverse order to calculate discounted returns.
+    let mut discounted_return: f32 = DEALTH_PENALTY as f32;
+    for ((state, action), reward) in traj.states.iter().zip(traj.actions.iter()).zip(traj.rewards.iter()).rev() {
+        let (state, action, reward) = (state.clone(), action.clone(), *reward);
+        // look through the objects in this state to see if any are in front of the ship 
+        // (within a 90 degree cone centered on the ship's velocity vector); if so, 
+        // add a small positive reward to incentivize the network to shoot at them
+        let mut orientation_reward = 0.0;
+        // for obj in &smallest_by_key(&state.objects, 1, |o| {
+        //     let dx = o.pos.x;
+        //     let dy = o.pos.y;
+        //     ordered_float::OrderedFloat(dx * dx + dy * dy)
+        // }) {
+        //     let obj_distance = obj.pos.length();
+        //     let dot_product = obj.pos.x/obj_distance;
+        //     orientation_reward += 100.*(dot_product + 1.0) / (2.0 * obj_distance); // Scale from [-1, 1] to [0, 1]
+        // }
+        discounted_return = reward as f32 + DISCOUNT_FACTOR * discounted_return;
+        sar_list.push(StateActionReward { state, action, reward: orientation_reward+discounted_return });
+    }
 
-    // Serialize the trajectory to YAML and append it as a new list item.
-    // The file is a YAML sequence: each entry is one trajectory (one ship lifetime).
-    let raw = serde_yaml::to_string(traj).expect("trajectory serialization failed");
+    // Append the SAR list to the RL resource's data buffer.
+    rl_resource.data_buffer.extend(sar_list);
+    // Ensure we don't exceed our cap on trajectory length
+    if rl_resource.data_buffer.len() > MAX_TRAJECTORY_LENGTH {
+        // Remove excess elements from the front
+        let drain_len = rl_resource.data_buffer.len() - MAX_TRAJECTORY_LENGTH;
+        rl_resource.data_buffer.drain(..drain_len);
+    }
 
-    // Convert the YAML mapping into a YAML list item:
-    //   first line  → "- <line>"
-    //   other lines → "  <line>"
-    // This produces a valid block-sequence entry that can be appended directly.
-    let list_item: String = raw
-        .lines()
-        .enumerate()
-        .map(|(i, line)| {
-            if i == 0 { format!("- {line}\n") } else { format!("  {line}\n") }
-        })
+    // Save the final deque of StateActionReward to disk as a YAML file for future training use.
+    let yaml_string = serde_yaml::to_string(&rl_resource.data_buffer).unwrap();
+    std::fs::write("trajectory_data.yaml", yaml_string).unwrap();
+
+    train_network_steps(rl_resource, DEATH_SGD_STEPS);
+}
+
+fn smallest_by_key<T, K, F>(v: &[T], k: usize, key_fn: F) -> Vec<&T>
+where
+    K: Ord,
+    F: Fn(&T) -> K,
+{
+    let mut indices: Vec<usize> = (0..v.len()).collect();
+    indices.sort_by_key(|&i| key_fn(&v[i]));
+    indices[..k.min(v.len())].iter().map(|&i| &v[i]).collect()
+}
+
+fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
+    let closest_objects = smallest_by_key(&state.objects, NET_NUM_OBJECTS, |o| {
+        let dx = o.pos.x;
+        let dy = o.pos.y;
+        ordered_float::OrderedFloat(dx * dx + dy * dy)
+    });
+    let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects.iter().map(|o| 
+        [o.pos.x, o.pos.y, o.vel.x, o.vel.y, state.vel, 
+            match o.kind { SpaceObjectKind::Ship => 1.0, SpaceObjectKind::Asteroid => 0.0 },
+            match o.kind { SpaceObjectKind::Ship => 0.0, SpaceObjectKind::Asteroid => 1.0 }
+        ]
+    ).collect();
+    // Pad with zeros if fewer than NET_NUM_OBJECTS in state
+    let mut padded = closest_states;
+    while padded.len() < NET_NUM_OBJECTS {
+        padded.push([0.0; NET_INPUT_DIM]);
+    }
+    return padded.into_iter()
+        .flat_map(|arr: [f32; NET_INPUT_DIM]| arr.into_iter())
         .collect();
+}
 
-    use std::fs::OpenOptions;
-    use std::io::Write as IoWrite;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("trajectories.yaml")
-        .expect("could not open trajectories.yaml for appending");
-    file.write_all(list_item.as_bytes())
-        .expect("could not write trajectory to trajectories.yaml");
+/// Run `steps` REINFORCE gradient updates, each on a randomly sampled mini-batch.
+/// Loss = -mean(log π(a|s) · G) summed across the three independent action heads.
+fn train_network_steps(rl: &mut RLResource, steps: usize) {
+    if rl.data_buffer.len() < BATCH_SIZE { return; }
+    let n_data = rl.data_buffer.len();
+    let mut rng = rand::thread_rng();
+
+    for _ in 0..steps {
+        // Copy batch data into owned Vecs so the data_buffer borrow ends before
+        // we touch policy_net.
+        let (states_tensor, returns_tensor, ti, ui, li) = {
+            let batch: Vec<&StateActionReward> = (0..BATCH_SIZE)
+                .map(|_| &rl.data_buffer[rng.gen_range(0..n_data)])
+                .collect();
+
+
+            // Flatten state_data to a single Vec<f32> and create tensors for states, returns, and action indices.
+            let state_data: Vec<f32>  = batch.iter().flat_map(|s| {
+                state_to_flat_vector(&s.state)
+            }).collect();
+
+
+            let return_data: Vec<f32> = batch.iter().map(|s| s.reward).collect();
+            let turn_idxs: Vec<i64>   = batch.iter().map(|s| match s.action.turn   { TurnAction::Left  => 0, TurnAction::Right => 1, TurnAction::None => 2 }).collect();
+            let thrust_idxs: Vec<i64> = batch.iter().map(|s| match s.action.thrust { ThrustAction::On  => 0, ThrustAction::Off => 1 }).collect();
+            let laser_idxs: Vec<i64>  = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => 0, LaserAction::None => 1 }).collect();
+            // For initial testing, use reward = ±10 for laser actions to see if the network can learn something at all.  Later, replace with actual discounted returns.
+            // let return_data: Vec<f32> = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => -10., LaserAction::None => 10. }).collect();
+
+            let states  = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,  [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), &rl.device);
+            let returns = Tensor::<TrainBackend, 2>::from_data(TensorData::new(return_data, [BATCH_SIZE, 1]), &rl.device);
+            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), &rl.device);
+            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), &rl.device);
+            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), &rl.device);
+            (states, returns, ti, ui, li)
+        }; // batch (data_buffer borrow) dropped here
+
+        // Forward pass + REINFORCE loss (lock policy_net for the duration).
+        let grads = {
+            let net_guard = rl.policy_net.lock().unwrap();
+            let net = net_guard.as_ref().unwrap();
+            let logits = net.forward(states_tensor);                           // [N, 7]
+
+            let turn_lps   = log_softmax(logits.clone().narrow(1, 0, 3), 1);  // [N, 3]
+            let thrust_lps = log_softmax(logits.clone().narrow(1, 3, 2), 1);  // [N, 2]
+            let laser_lps  = log_softmax(logits.narrow(1, 5, 2), 1);          // [N, 2]
+
+            // Sum log-probs of chosen actions across all three heads, then scale by return.
+            let log_prob = turn_lps.clone().gather(1, ti)
+                + thrust_lps.clone().gather(1, ui)
+                + laser_lps.clone().gather(1, li);                                     // [N, 1]
+            let product: Tensor<TrainBackend, 2> = log_prob * returns_tensor;
+            let entropy = (-(turn_lps.clone().mul(turn_lps.exp())).sum_dim(1)
+                - thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
+                - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();                // [N]
+            let pure_loss = product.mean().neg();
+            let loss = pure_loss.clone() + ENTROPY_COEFF * entropy.clone().neg(); // Maximize entropy to encourage exploration
+
+            let loss_val = pure_loss.into_scalar().to_f64();
+            let entropy_val = entropy.into_scalar().to_f64();
+
+            rl.writer.add_scalar("train/loss", loss_val as f32, rl.step);
+            rl.writer.add_scalar("train/entropy", entropy_val as f32, rl.step);
+
+            let raw = loss.backward();
+            GradientsParams::from_grads(raw, net)
+        }; // net_guard (lock) released here
+
+        // Optimizer step: take model by value, update, store back.
+        let net = rl.policy_net.lock().unwrap().take().unwrap();
+        let net = rl.optimizer.lock().unwrap().step(LEARNING_RATE, net, grads);
+        *rl.policy_net.lock().unwrap() = Some(net);
+        rl.step += 1;
+    }
 }
 
 // --- Setup ---
@@ -474,9 +707,9 @@ fn spawn_wave(
     existing_enemies: Query<Entity, With<EnemyShip>>,
 ) {
     // Clear any enemy ships remaining from the previous wave
-    for e in &existing_enemies {
-        commands.entity(e).despawn();
-    }
+    // for e in &existing_enemies {
+    //     commands.entity(e).despawn();
+    // }
     let count = INITIAL_ASTEROIDS + wave.0;
     for _ in 0..count {
         spawn_asteroid(
@@ -488,7 +721,24 @@ fn spawn_wave(
             random_velocity(ASTEROID_LARGE_SPEED),
         );
     }
-    for _ in 0..INITIAL_ENEMY_SHIPS {
+    for _ in 0..(INITIAL_ENEMY_SHIPS - existing_enemies.iter().count() as u32) {
+        spawn_enemy_ship(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            random_edge_position(),
+            random_velocity(ENEMY_SHIP_SPEED),
+        );
+    }
+}
+
+fn spawn_enemies(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    existing_enemies: Query<Entity, With<EnemyShip>>,
+) {
+    for _ in 0..(INITIAL_ENEMY_SHIPS - existing_enemies.iter().count() as u32) {
         spawn_enemy_ship(
             &mut commands,
             &mut meshes,
@@ -798,8 +1048,10 @@ fn enemy_ship_fire(
             let forward = transform.rotation * Vec3::Y;
             let tip = transform.translation + forward * 20.0;
             let vel = forward.truncate() * LASER_SPEED;
+            // actions.last() is Some here (we checked above), so len() >= 1.
+            let fired_at_step = trajectory.actions.len() - 1;
             commands.spawn((
-                EnemyLaser { lifetime: LASER_LIFETIME, owner: enemy_entity },
+                EnemyLaser { lifetime: LASER_LIFETIME, owner: enemy_entity, fired_at_step },
                 Velocity(vel),
                 Transform::from_translation(tip).with_rotation(transform.rotation),
                 Sprite {
@@ -841,7 +1093,7 @@ fn enemy_laser_asteroid_collision(
     mut materials: ResMut<Assets<ColorMaterial>>,
     laser_query: Query<(Entity, &Transform, &EnemyLaser)>,
     asteroid_query: Query<(Entity, &Transform, &Asteroid)>,
-    mut score_query: Query<&mut EnemyScore>,
+    mut owner_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
 ) {
     for (laser_entity, laser_tf, enemy_laser) in &laser_query {
         let lpos = laser_tf.translation.truncate();
@@ -877,8 +1129,15 @@ fn enemy_laser_asteroid_collision(
                         ASTEROID_SMALL_POINTS
                     }
                 };
-                if let Ok(mut score) = score_query.get_mut(enemy_laser.owner) {
+                if let Ok((mut score, mut traj)) = owner_query.get_mut(enemy_laser.owner) {
                     score.0 += points;
+                    // Retroactively credit the step when the laser was fired.
+                    // If the owner was destroyed before this hit, get_mut returns Err
+                    // and we correctly skip the attribution.
+                    let step = enemy_laser.fired_at_step;
+                    if step < traj.rewards.len() {
+                        traj.rewards[step] += points as i32;
+                    }
                 }
                 break;
             }
@@ -893,8 +1152,8 @@ fn enemy_laser_player_ship_collision(
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
     laser_query: Query<(Entity, &Transform, &EnemyLaser)>,
-    ship_query: Query<(Entity, &Transform), With<Ship>>,
-    mut score_query: Query<&mut EnemyScore>,
+    ship_query: Query<(Entity, &Transform), (With<Ship>, Without<NeedsShipMesh>)>,
+    mut owner_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
 ) {
     if *state.get() != GameState::Playing { return; }
     let Ok((ship_entity, ship_tf)) = ship_query.get_single() else { return };
@@ -903,8 +1162,12 @@ fn enemy_laser_player_ship_collision(
         let lpos = laser_tf.translation.truncate();
         if lpos.distance(spos) < 10.0 {
             commands.entity(laser_entity).despawn();
-            if let Ok(mut score) = score_query.get_mut(enemy_laser.owner) {
-                score.0 += ENEMY_SHIP_POINTS; // 200 pts for killing a ship
+            if let Ok((mut score, mut traj)) = owner_query.get_mut(enemy_laser.owner) {
+                score.0 += ENEMY_SHIP_POINTS;
+                let step = enemy_laser.fired_at_step;
+                if step < traj.rewards.len() {
+                    traj.rewards[step] += ENEMY_SHIP_POINTS as i32;
+                }
             }
             commands.entity(ship_entity).despawn();
             if lives.0 > 0 {
@@ -920,13 +1183,13 @@ fn enemy_laser_player_ship_collision(
 }
 
 fn record_trajectories(
-    policy: Res<PolicyResource>,
+    rl: Res<RLResource>,
     // ParamSet resolves the conflict between reading all enemy ships (for the objects list)
     // and mutating each enemy ship's Trajectory in the same system.
     //   p0 – mutable Trajectory access (write-only target; all other fields are &)
     //   p1 – pure read of the same archetype for the world-snapshot
     mut param_set: ParamSet<(
-        Query<(Entity, &Transform, &Velocity, &EnemyScore, &mut Trajectory), With<EnemyShip>>,
+        Query<(Entity, &Transform, &Velocity, &mut Trajectory), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
     )>,
     // Both of these are immutable reads; no game-world component is written here.
@@ -934,8 +1197,11 @@ fn record_trajectories(
     asteroid_query: Query<(&Transform, &Velocity), With<Asteroid>>,
 ) {
     let mut rng = rand::thread_rng();
-    // Lock the shared network once for the whole frame; released at end of function.
-    let net = policy.net.lock().unwrap();
+    // Create a gradient-free inference copy of the network for this frame.
+    let inference_net = {
+        let guard = rl.policy_net.lock().unwrap();
+        guard.as_ref().unwrap().valid()
+    };
 
     // --- Immutable world snapshot (p1) ---
     // Collected into plain Vecs so there is no live borrow when we switch to p0.
@@ -955,7 +1221,7 @@ fn record_trajectories(
         .collect();
 
     // --- Per-ship trajectory step (p0) ---
-    for (entity, tf, vel_comp, score, mut traj) in param_set.p0().iter_mut() {
+    for (entity, tf, vel_comp, mut traj) in param_set.p0().iter_mut() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
 
@@ -1006,13 +1272,17 @@ fn record_trajectories(
         // Fresh, immutable value built entirely from copies of world data.
         let state = ShipState { vel: ship_vel.length(), objects };
 
-        // Reward delta: difference in this ship's cumulative score since last frame.
-        let reward = score.0 as i32 - traj.prev_score as i32;
+        // Create an input tensor from this state for the network.  No references to world data, so no live borrow.
+        let flat_state = state_to_flat_vector(&state);
+
+        // Reward starts at 0 each frame; retroactively incremented by collision
+        // systems when a laser fired at this step later destroys something.
+        let reward = 0i32;
 
         // --- Network inference ---
         // Input: (1, 1) tensor containing this ship's speed.
-        let input = Tensor::<AiBackend, 2>::from_data([[state.vel]], &policy.device);
-        let logits_tensor = net.forward(input);
+        let input = Tensor::<AiBackend, 3>::from_data(TensorData::new(flat_state, vec![1, NET_NUM_OBJECTS, NET_INPUT_DIM]), &rl.device);
+        let logits_tensor = inference_net.forward(input);
         // logits shape: (1, 7) → flatten to Vec<f32> of length 7.
         // Slices: [0..3] turn, [3..5] thrust, [5..7] laser.
         let logits: Vec<f32> = logits_tensor.into_data().into_vec().expect("logit extraction failed");
@@ -1032,14 +1302,17 @@ fn record_trajectories(
         traj.states.push(state);
         traj.actions.push(action);
         traj.rewards.push(reward);
-        traj.prev_score = score.0;
     }
+}
+
+fn train_policy_frame(mut rl: ResMut<RLResource>) {
+    train_network_steps(&mut *rl, FRAME_SGD_STEPS);
 }
 
 fn laser_enemy_ship_collision(
     mut commands: Commands,
     mut score: ResMut<Score>,
-    policy: Res<PolicyResource>,
+    mut rl_resource: ResMut<RLResource>,
     laser_query: Query<(Entity, &Transform), With<Laser>>,
     enemy_query: Query<(Entity, &Transform, &Trajectory), With<EnemyShip>>,
 ) {
@@ -1049,7 +1322,7 @@ fn laser_enemy_ship_collision(
             let epos = enemy_tf.translation.truncate();
             if lpos.distance(epos) < ENEMY_SHIP_RADIUS {
                 commands.entity(laser_entity).despawn();
-                validate_trajectory(trajectory, &policy);
+                validate_trajectory(trajectory, &mut *rl_resource);
                 commands.entity(enemy_entity).despawn();
                 score.0 += ENEMY_SHIP_POINTS;
                 break;
@@ -1060,7 +1333,7 @@ fn laser_enemy_ship_collision(
 
 fn enemy_ship_asteroid_collision(
     mut commands: Commands,
-    policy: Res<PolicyResource>,
+    mut rl_resource: ResMut<RLResource>,
     enemy_query: Query<(Entity, &Transform, &Trajectory), With<EnemyShip>>,
     asteroid_query: Query<(&Transform, &Asteroid)>,
 ) {
@@ -1069,7 +1342,7 @@ fn enemy_ship_asteroid_collision(
         for (ast_tf, asteroid) in &asteroid_query {
             let apos = ast_tf.translation.truncate();
             if epos.distance(apos) < asteroid.radius + ENEMY_SHIP_RADIUS {
-                validate_trajectory(trajectory, &policy);
+                validate_trajectory(trajectory, &mut *rl_resource);
                 commands.entity(enemy_entity).despawn();
                 break;
             }
@@ -1083,7 +1356,7 @@ fn ship_enemy_ship_collision(
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
-    ship_query: Query<(Entity, &Transform), With<Ship>>,
+    ship_query: Query<(Entity, &Transform), (With<Ship>, Without<NeedsShipMesh>)>,
     enemy_query: Query<&Transform, With<EnemyShip>>,
 ) {
     if *state.get() != GameState::Playing { return; }
@@ -1170,7 +1443,7 @@ fn ship_asteroid_collision(
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
-    ship_query: Query<(Entity, &Transform), With<Ship>>,
+    ship_query: Query<(Entity, &Transform), (With<Ship>, Without<NeedsShipMesh>)>,
     asteroid_query: Query<(&Transform, &Asteroid)>,
 ) {
     if *state.get() != GameState::Playing { return; }
@@ -1235,7 +1508,6 @@ fn on_game_over(mut commands: Commands, score: Res<Score>) {
 
 fn game_over_input(
     keyboard: Res<ButtonInput<KeyCode>>,
-    state: Res<State<GameState>>,
     mut next_state: ResMut<NextState<GameState>>,
     mut commands: Commands,
     mut score: ResMut<Score>,
@@ -1247,7 +1519,6 @@ fn game_over_input(
     enemy_lasers: Query<Entity, With<EnemyLaser>>,
     game_over_text: Query<Entity, With<GameOverText>>,
 ) {
-    if *state.get() != GameState::GameOver { return; }
     if keyboard.just_pressed(KeyCode::KeyR) {
         for e in &asteroids { commands.entity(e).despawn(); }
         for e in &lasers { commands.entity(e).despawn(); }

@@ -8,7 +8,10 @@ bevy = { version = "0.15", features = ["default", "serialize"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-burn = { version = "0.20", features = ["ndarray"] }
+serde-pickle = "1.1"
+ordered-float = "5.0"
+burn = { version = "0.20", features = ["ndarray", "autodiff"] }
+tensorboard-rs = "0.5"   # or "tfrecord"
 
 [profile.dev]
 opt-level = 1
