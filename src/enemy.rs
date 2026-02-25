@@ -38,14 +38,16 @@ pub fn spawn_enemies(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    config: Res<SimConfig>,
     existing_enemies: Query<Entity, With<EnemyShip>>,
 ) {
-    for _ in 0..(INITIAL_ENEMY_SHIPS - existing_enemies.iter().count() as u32) {
+    let deficit = config.n_ships.saturating_sub(existing_enemies.iter().count() as u32);
+    for _ in 0..deficit {
         spawn_enemy_ship(
             &mut commands,
             &mut meshes,
             &mut materials,
-            random_edge_position(),
+            random_edge_position(config.world_w, config.world_h),
             random_velocity(ENEMY_SHIP_SPEED),
         );
     }

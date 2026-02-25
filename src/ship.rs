@@ -102,12 +102,13 @@ pub fn ship_thrust(
 /// Applies velocity and screen-wrapping for every ship (player and enemy).
 pub fn ship_move(
     time: Res<Time>,
+    config: Res<SimConfig>,
     mut query: Query<(&mut Transform, &Velocity), With<Ship>>,
 ) {
     let dt = time.delta_secs();
     for (mut transform, vel) in &mut query {
         transform.translation.x += vel.0.x * dt;
         transform.translation.y += vel.0.y * dt;
-        wrap_position(&mut transform.translation);
+        wrap_position(&mut transform.translation, config.world_w, config.world_h);
     }
 }

@@ -12,6 +12,27 @@ pub enum GameState {
 
 // --- Resources ---
 
+/// Runtime simulation configuration, parsed from CLI args.
+///
+/// `world_w / world_h` are the wrap boundaries for the game world and scale
+/// with `n_ships` to maintain constant ship density.  `max_asteroids` and
+/// `min_asteroids` scale proportionally to ship count for the same reason.
+#[derive(Resource, Clone)]
+pub struct SimConfig {
+    /// Number of AI enemy ships kept alive at all times.
+    pub n_ships: u32,
+    /// When true the game window is hidden and the loop runs uncapped.
+    pub headless: bool,
+    /// World wrap width  (= WINDOW_WIDTH  × sqrt(n_ships / default_ships)).
+    pub world_w: f32,
+    /// World wrap height (= WINDOW_HEIGHT × sqrt(n_ships / default_ships)).
+    pub world_h: f32,
+    /// Scaled asteroid cap (= MAX_ASTEROIDS × n_ships / default_ships).
+    pub max_asteroids: usize,
+    /// Scaled asteroid floor (= MIN_ASTEROIDS × n_ships / default_ships).
+    pub min_asteroids: usize,
+}
+
 #[derive(Resource)]
 pub struct Score(pub u32);
 
@@ -185,7 +206,7 @@ pub struct Powerup {
 /// Bit N is set in `flags` when the powerup represented by `POWERUP_BIT_* = 1 << N`
 /// is currently active; `timers[N]` holds the remaining seconds.
 pub const POWERUP_BIT_RAPID_FIRE: u8 = 1 << 0;
-#[warn(dead_code)]
+#[allow(unused_variables)]
 pub const POWERUP_BIT_RESERVED: u8   = 1 << 1; // placeholder for the next powerup
 
 /// Tracks which powerups are active on a ship entity and how much time each has left.

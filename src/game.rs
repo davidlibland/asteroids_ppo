@@ -11,15 +11,21 @@ pub fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    config: Res<SimConfig>,
 ) {
-    commands.spawn(Camera2d::default());
-    spawn_ship_with_mesh(&mut commands, &mut meshes, &mut materials);
-    spawn_hud(&mut commands);
+    // In headless mode skip rendering entities: camera, player ship, and HUD.
+    // All game-logic systems handle empty player queries safely.
+    if !config.headless {
+        commands.spawn(Camera2d::default());
+        spawn_ship_with_mesh(&mut commands, &mut meshes, &mut materials);
+        spawn_hud(&mut commands);
+    }
 }
 
 pub fn spawn_wave(
     mut commands: Commands,
     wave: Res<WaveCount>,
+    config: Res<SimConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     existing_enemies: Query<Entity, With<EnemyShip>>,
@@ -34,17 +40,17 @@ pub fn spawn_wave(
             &mut meshes,
             &mut materials,
             AsteroidSize::Large,
-            random_edge_position(),
+            random_edge_position(config.world_w, config.world_h),
             random_velocity(ASTEROID_LARGE_SPEED),
         );
     }
-    let enemy_count = (INITIAL_ENEMY_SHIPS as usize).saturating_sub(existing_enemies.iter().count());
+    let enemy_count = (config.n_ships as usize).saturating_sub(existing_enemies.iter().count());
     for _ in 0..enemy_count {
         spawn_enemy_ship(
             &mut commands,
             &mut meshes,
             &mut materials,
-            random_edge_position(),
+            random_edge_position(config.world_w, config.world_h),
             random_velocity(ENEMY_SHIP_SPEED),
         );
     }

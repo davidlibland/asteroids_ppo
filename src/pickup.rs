@@ -47,13 +47,14 @@ pub fn spawn_powerup(
 /// Slowly drifts and wraps all pickups so they stay on screen.
 pub fn pickup_move(
     time: Res<Time>,
+    config: Res<SimConfig>,
     mut query: Query<(&mut Transform, &Velocity), Or<(With<Gold>, With<Powerup>)>>,
 ) {
     let dt = time.delta_secs();
     for (mut transform, vel) in &mut query {
         transform.translation.x += vel.0.x * dt;
         transform.translation.y += vel.0.y * dt;
-        wrap_position(&mut transform.translation);
+        wrap_position(&mut transform.translation, config.world_w, config.world_h);
     }
 }
 

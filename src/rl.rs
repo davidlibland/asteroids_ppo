@@ -11,12 +11,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
 use crate::constants::*;
-use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, PlayerShip, Velocity, POWERUP_BIT_RAPID_FIRE};
+use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, PlayerShip, SimConfig, Velocity, POWERUP_BIT_RAPID_FIRE};
 
 // Constants:
 
@@ -678,18 +678,24 @@ pub fn spawn_training_thread(
         let mut step = initial_step;
         let mut stats = StepStats::new();
         let device: <AiBackend as Backend>::Device = Default::default();
+        let mut last_throughput_log = Instant::now();
+        let mut samples_since_log: usize = 0;
+        let mut steps_since_log: usize = 0;
 
         loop {
             // Block up to one frame waiting for a new trajectory.
             match traj_rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(traj) => {
+                    samples_since_log += traj.states.len();
                     process_trajectory_on_thread(
                         &traj, &inner, &mut data_buffer, &device, &mut writer, step,
                     );
+                    let step_before = step;
                     train_steps_on_thread(
                         &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
                         DEATH_SGD_STEPS, &mut stats,
                     );
+                    steps_since_log += step - step_before;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     // Game has exited — save everything and shut down.
@@ -700,16 +706,32 @@ pub fn spawn_training_thread(
             }
 
             // Steady-state: keep training as long as buffer is warm.
+            let step_before = step;
             train_steps_on_thread(
                 &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
                 FRAME_SGD_STEPS, &mut stats,
             );
+            steps_since_log += step - step_before;
 
             // Push fresh inference weights and bump the generation counter so the
             // game thread knows to clone the updated model on its next frame.
             let updated = inner.policy_net.as_ref().unwrap().valid();
             *inference_policy.lock().unwrap() = updated;
             net_generation.fetch_add(1, Ordering::Relaxed);
+
+            // Throughput logging every 10 seconds.
+            let elapsed = last_throughput_log.elapsed();
+            if elapsed >= Duration::from_secs(10) {
+                let secs = elapsed.as_secs_f32();
+                let sps = samples_since_log as f32 / secs;
+                let gps = steps_since_log as f32 / secs;
+                writer.add_scalar("throughput/samples_per_sec", sps, step);
+                writer.add_scalar("throughput/sgd_steps_per_sec", gps, step);
+                println!("[rl] step={step}  {sps:.1} samples/s  {gps:.1} sgd/s");
+                samples_since_log = 0;
+                steps_since_log = 0;
+                last_throughput_log = Instant::now();
+            }
         }
     })
 }
@@ -726,6 +748,7 @@ fn log_softmax_cpu(logits: &[f32]) -> Vec<f32> {
 
 pub fn record_trajectories(
     rl: Res<RLResource>,
+    config: Res<SimConfig>,
     mut local: Local<(usize, Option<RLNet<AiBackend>>)>,
     mut param_set: ParamSet<(
         Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups, &EnemyFireCooldown), With<EnemyShip>>,
@@ -735,6 +758,8 @@ pub fn record_trajectories(
     asteroid_query: Query<(&Transform, &Velocity), With<Asteroid>>,
 ) {
     let mut rng = rand::thread_rng();
+    let world_w = config.world_w;
+    let world_h = config.world_h;
 
     // Only clone the inference net when the training thread has pushed new weights.
     let current_gen = rl.net_generation.load(Ordering::Relaxed);
@@ -776,14 +801,14 @@ pub fn record_trajectories(
             v.x * sin_a + v.y * cos_a,
         );
 
-        let hw = WINDOW_WIDTH / 2.0;
-        let hh = WINDOW_HEIGHT / 2.0;
+        let hw = world_w / 2.0;
+        let hh = world_h / 2.0;
         let relative_pos = |obj_pos: Vec2| -> Vec2 {
             let mut rel = obj_pos - ship_pos;
-            if rel.x >  hw { rel.x -= WINDOW_WIDTH;  }
-            if rel.x < -hw { rel.x += WINDOW_WIDTH;  }
-            if rel.y >  hh { rel.y -= WINDOW_HEIGHT; }
-            if rel.y < -hh { rel.y += WINDOW_HEIGHT; }
+            if rel.x >  hw { rel.x -= world_w; }
+            if rel.x < -hw { rel.x += world_w; }
+            if rel.y >  hh { rel.y -= world_h; }
+            if rel.y < -hh { rel.y += world_h; }
             rotate_r(rel)
         };
 

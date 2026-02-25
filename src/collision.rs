@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use std::collections::{HashMap, HashSet};
 use crate::constants::*;
 use crate::components::*;
 use crate::utils::{random_edge_position, random_velocity};
@@ -11,6 +12,103 @@ fn rotate_vec2(v: Vec2, angle: f32) -> Vec2 {
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
+// ---------------------------------------------------------------------------
+// Spatial grid
+// ---------------------------------------------------------------------------
+
+/// Cell size chosen so that even the largest asteroid (radius 45) is fully
+/// contained in a 3×3 neighbourhood of cells around a query point.
+const GRID_CELL: f32 = 80.0;
+
+/// One entry stored per asteroid in the grid.
+#[derive(Clone)]
+pub struct AsteroidEntry {
+    pub entity: Entity,
+    pub pos:    Vec2,
+    pub radius: f32,
+    pub size:   AsteroidSize,
+}
+
+/// Uniform-grid spatial index rebuilt from scratch each frame.
+///
+/// Stores asteroids and enemy ships separately so that each collision system
+/// only pays for the entities it cares about.
+#[derive(Resource, Default)]
+pub struct SpatialGrid {
+    asteroids:    HashMap<(i32, i32), Vec<AsteroidEntry>>,
+    enemy_ships:  HashMap<(i32, i32), Vec<(Entity, Vec2)>>,
+    /// Total number of asteroids this frame (used for the MAX_ASTEROIDS guard).
+    pub asteroid_count: usize,
+}
+
+impl SpatialGrid {
+    fn cell(pos: Vec2) -> (i32, i32) {
+        ((pos.x / GRID_CELL).floor() as i32,
+         (pos.y / GRID_CELL).floor() as i32)
+    }
+
+    /// Iterate over all asteroid entries whose cell is within 1 cell of `pos`.
+    fn nearby_asteroids(&self, pos: Vec2) -> impl Iterator<Item = &AsteroidEntry> {
+        let (cx, cy) = Self::cell(pos);
+        // 3×3 neighbourhood — safe even near wrapping boundaries since any
+        // missed wrap-edge collisions are a pre-existing limitation.
+        [
+            (cx-1,cy-1),(cx,cy-1),(cx+1,cy-1),
+            (cx-1,cy  ),(cx,cy  ),(cx+1,cy  ),
+            (cx-1,cy+1),(cx,cy+1),(cx+1,cy+1),
+        ]
+        .into_iter()
+        .flat_map(|key| self.asteroids.get(&key).into_iter().flatten())
+    }
+
+    /// Iterate over all enemy-ship entries within 1 cell of `pos`.
+    fn nearby_ships(&self, pos: Vec2) -> impl Iterator<Item = (Entity, Vec2)> + '_ {
+        let (cx, cy) = Self::cell(pos);
+        [
+            (cx-1,cy-1),(cx,cy-1),(cx+1,cy-1),
+            (cx-1,cy  ),(cx,cy  ),(cx+1,cy  ),
+            (cx-1,cy+1),(cx,cy+1),(cx+1,cy+1),
+        ]
+        .into_iter()
+        .flat_map(|key| self.enemy_ships.get(&key).into_iter().flatten().copied())
+    }
+}
+
+/// Rebuild the spatial grid from current entity positions.  Must run before
+/// any collision system each frame (enforced by `.after(build_spatial_grid)`
+/// in `main.rs`).
+pub fn build_spatial_grid(
+    mut grid: ResMut<SpatialGrid>,
+    asteroid_query: Query<(Entity, &Transform, &Asteroid)>,
+    ship_query:     Query<(Entity, &Transform), With<EnemyShip>>,
+) {
+    grid.asteroids.clear();
+    grid.enemy_ships.clear();
+
+    let mut count = 0usize;
+    for (entity, tf, asteroid) in &asteroid_query {
+        let pos = tf.translation.truncate();
+        grid.asteroids
+            .entry(SpatialGrid::cell(pos))
+            .or_default()
+            .push(AsteroidEntry { entity, pos, radius: asteroid.radius, size: asteroid.size });
+        count += 1;
+    }
+    grid.asteroid_count = count;
+
+    for (entity, tf) in &ship_query {
+        let pos = tf.translation.truncate();
+        grid.enemy_ships
+            .entry(SpatialGrid::cell(pos))
+            .or_default()
+            .push((entity, pos));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collision systems
+// ---------------------------------------------------------------------------
+
 /// Handles hits from both player and enemy lasers on asteroids.
 pub fn laser_asteroid_collision(
     mut commands: Commands,
@@ -18,26 +116,29 @@ pub fn laser_asteroid_collision(
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut score: ResMut<Score>,
     mut tot_enemy_score: ResMut<TotalEnemyScore>,
+    config: Res<SimConfig>,
+    grid: Res<SpatialGrid>,
     laser_query: Query<(Entity, &Transform, &Laser)>,
-    asteroid_query: Query<(Entity, &Transform, &Asteroid)>,
     mut owner_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
 ) {
-    let n_asteroids = asteroid_query.iter().count();
+    let n_asteroids = grid.asteroid_count;
+    let mut hit_lasers: HashSet<Entity> = HashSet::new();
+    let mut hit_asteroids: HashSet<Entity> = HashSet::new();
     for (laser_entity, laser_tf, laser) in &laser_query {
+        if hit_lasers.contains(&laser_entity) { continue; }
         let lpos = laser_tf.translation.truncate();
-        for (ast_entity, ast_tf, asteroid) in &asteroid_query {
-            let apos = ast_tf.translation.truncate();
-            if lpos.distance(apos) < asteroid.radius {
+        for entry in grid.nearby_asteroids(lpos) {
+            if hit_asteroids.contains(&entry.entity) { continue; }
+            if lpos.distance(entry.pos) < entry.radius {
+                hit_lasers.insert(laser_entity);
+                hit_asteroids.insert(entry.entity);
                 commands.entity(laser_entity).despawn();
-                let pos = ast_tf.translation.truncate();
+                let pos = entry.pos;
                 let vel_base = random_velocity(1.0);
-                let points = match asteroid.size {
+                let points = match entry.size {
                     AsteroidSize::Large => {
-                        commands.entity(ast_entity).despawn();
-                        // Spawn 2 medium asteroids with diverging velocities
-                        // If we don't have more than MAX_ASTEROIDS capacity, otherwise just 
-                        // despawn without splitting to avoid overwhelming the system.
-                        if n_asteroids + 1 < MAX_ASTEROIDS {
+                        commands.entity(entry.entity).despawn();
+                        if n_asteroids + 1 < config.max_asteroids {
                             for i in 0..2 {
                                 let angle = (i as f32) * std::f32::consts::PI;
                                 let v = rotate_vec2(vel_base, angle) * ASTEROID_MEDIUM_SPEED;
@@ -48,11 +149,8 @@ pub fn laser_asteroid_collision(
                         ASTEROID_LARGE_POINTS
                     }
                     AsteroidSize::Medium => {
-                        commands.entity(ast_entity).despawn();
-                        // Spawn 3 small asteroids with diverging velocities
-                        // If we don't have more than MAX_ASTEROIDS capacity, otherwise just 
-                        // despawn without splitting to avoid overwhelming the system.
-                        if n_asteroids + 2 < MAX_ASTEROIDS {
+                        commands.entity(entry.entity).despawn();
+                        if n_asteroids + 2 < config.max_asteroids {
                             for i in 0..3 {
                                 let angle = (i as f32 / 3.0) * std::f32::consts::TAU;
                                 let v = rotate_vec2(vel_base, angle) * ASTEROID_SMALL_SPEED;
@@ -63,24 +161,21 @@ pub fn laser_asteroid_collision(
                         ASTEROID_MEDIUM_POINTS
                     }
                     AsteroidSize::Small => {
-                        commands.entity(ast_entity).despawn();
+                        commands.entity(entry.entity).despawn();
                         maybe_spawn_pickup(&mut commands, &mut meshes, &mut materials, pos, vel_base * 15.0);
-                        // If we're already under the minimum asteroid count, spawn a new one to maintain challenge
-                        let count = MIN_ASTEROIDS.saturating_sub(n_asteroids - 1); // +1 because we've already despawned one asteroid
+                        let count = config.min_asteroids.saturating_sub(n_asteroids - 1);
                         for _ in 0..count {
                             spawn_asteroid(&mut commands, &mut meshes, &mut materials,
-                                AsteroidSize::Large, random_edge_position(), random_velocity(ASTEROID_LARGE_SPEED));
+                                AsteroidSize::Large,
+                                random_edge_position(config.world_w, config.world_h),
+                                random_velocity(ASTEROID_LARGE_SPEED));
                         }
                         ASTEROID_SMALL_POINTS
                     }
                 };
                 match laser.owner {
-                    None => {
-                        // Player laser: credit global score
-                        score.0 += points;
-                    }
+                    None => { score.0 += points; }
                     Some((owner_entity, fired_at_step)) => {
-                        // Enemy laser: credit the firing ship's score and trajectory
                         if let Ok((mut escore, mut traj)) = owner_query.get_mut(owner_entity) {
                             escore.0 += points;
                             tot_enemy_score.0 += points;
@@ -101,17 +196,25 @@ pub fn laser_enemy_ship_collision(
     mut commands: Commands,
     mut score: ResMut<Score>,
     rl_resource: Res<RLResource>,
+    grid: Res<SpatialGrid>,
     laser_query: Query<(Entity, &Transform, &Laser)>,
-    enemy_query: Query<(Entity, &Transform, &Trajectory), With<EnemyShip>>,
+    traj_query: Query<&Trajectory, With<EnemyShip>>,
 ) {
+    let mut hit_lasers: HashSet<Entity> = HashSet::new();
+    let mut hit_enemies: HashSet<Entity> = HashSet::new();
     for (laser_entity, laser_tf, laser) in &laser_query {
         if laser.owner.is_some() { continue; }
+        if hit_lasers.contains(&laser_entity) { continue; }
         let lpos = laser_tf.translation.truncate();
-        for (enemy_entity, enemy_tf, trajectory) in &enemy_query {
-            let epos = enemy_tf.translation.truncate();
+        for (enemy_entity, epos) in grid.nearby_ships(lpos) {
+            if hit_enemies.contains(&enemy_entity) { continue; }
             if lpos.distance(epos) < ENEMY_SHIP_RADIUS {
+                hit_lasers.insert(laser_entity);
+                hit_enemies.insert(enemy_entity);
                 commands.entity(laser_entity).despawn();
-                validate_trajectory(trajectory, &rl_resource);
+                if let Ok(trajectory) = traj_query.get(enemy_entity) {
+                    validate_trajectory(trajectory, &rl_resource);
+                }
                 commands.entity(enemy_entity).despawn();
                 score.0 += ENEMY_SHIP_POINTS;
                 break;
@@ -169,15 +272,14 @@ pub fn ship_asteroid_collision(
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
     rl_resource: Res<RLResource>,
+    grid: Res<SpatialGrid>,
     ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&Trajectory>), (With<Ship>, Without<NeedsShipMesh>)>,
-    asteroid_query: Query<(&Transform, &Asteroid)>,
 ) {
     for (entity, ship_tf, player_ship, traj) in &ship_query {
         if player_ship.is_some() && *state.get() != GameState::Playing { continue; }
         let spos = ship_tf.translation.truncate();
-        for (ast_tf, asteroid) in &asteroid_query {
-            let apos = ast_tf.translation.truncate();
-            if spos.distance(apos) < asteroid.radius + 10.0 {
+        for entry in grid.nearby_asteroids(spos) {
+            if spos.distance(entry.pos) < entry.radius + 10.0 {
                 if player_ship.is_some() {
                     commands.entity(entity).despawn();
                     if lives.0 > 0 {
@@ -207,14 +309,13 @@ pub fn ship_enemy_ship_collision(
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
+    grid: Res<SpatialGrid>,
     ship_query: Query<(Entity, &Transform), (With<PlayerShip>, Without<NeedsShipMesh>)>,
-    enemy_query: Query<&Transform, With<EnemyShip>>,
 ) {
     if *state.get() != GameState::Playing { return; }
     let Ok((ship_entity, ship_tf)) = ship_query.get_single() else { return };
     let spos = ship_tf.translation.truncate();
-    for enemy_tf in &enemy_query {
-        let epos = enemy_tf.translation.truncate();
+    for (_, epos) in grid.nearby_ships(spos) {
         if spos.distance(epos) < ENEMY_SHIP_RADIUS + 10.0 {
             commands.entity(ship_entity).despawn();
             if lives.0 > 0 {

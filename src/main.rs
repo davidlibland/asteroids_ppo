@@ -23,6 +23,16 @@ use components::*;
 use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, TrainBackend};
 
 fn main() {
+    // --- CLI args ---
+    let args: Vec<String> = std::env::args().collect();
+    let headless = args.iter().any(|a| a == "--headless");
+    let fresh    = args.iter().any(|a| a == "--fresh");
+    let n_ships: u32 = args.iter()
+        .position(|a| a == "--ships")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if headless { 32 } else { INITIAL_ENEMY_SHIPS });
+
     let device: <AiBackend as Backend>::Device = Default::default();
     let policy_net = RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM);
     let value_net  = RLNet::<TrainBackend>::new(&device, 1);
@@ -36,21 +46,13 @@ fn main() {
         value_optim:  value_optimizer,
     };
 
-    // Parse --fresh flag: forces a brand-new run ignoring any prior saved state.
-    let fresh = std::env::args().any(|a| a == "--fresh");
-
-    // Locate (or create) the run directory and optionally resume saved state.
     let setup = experiment::setup_run(fresh, &mut inner);
 
-    // Shared inference weights: seeded from whatever policy is now in inner
-    // (freshly initialised or loaded from disk).
     let initial_inference = inner.policy_net.as_ref().unwrap().valid();
     let inference_policy: std::sync::Arc<std::sync::Mutex<RLNet<AiBackend>>> =
         std::sync::Arc::new(std::sync::Mutex::new(initial_inference));
     let net_generation = std::sync::Arc::new(AtomicUsize::new(0));
 
-    // Bounded channel: game thread sends trajectories, training thread processes them.
-    // Capacity of 64 means at most 64 unprocessed deaths queued before we start dropping.
     let (traj_tx, traj_rx) = std::sync::mpsc::sync_channel::<rl::Trajectory>(64);
 
     rl::spawn_training_thread(
@@ -70,16 +72,54 @@ fn main() {
         device,
     };
 
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Asteroids".into(),
-                resolution: (WINDOW_WIDTH, WINDOW_HEIGHT).into(),
-                resizable: false,
+    let r = n_ships as f32 / INITIAL_ENEMY_SHIPS as f32;
+    let world_w = WINDOW_WIDTH * r.sqrt();
+    let world_h = WINDOW_HEIGHT * r.sqrt();
+    let sim_config = SimConfig {
+        n_ships,
+        headless,
+        world_w,
+        world_h,
+        max_asteroids: (MAX_ASTEROIDS as f32 * r).max(1.0) as usize,
+        min_asteroids: (MIN_ASTEROIDS as f32 * r).max(1.0) as usize,
+    };
+
+    // --- Plugin setup ---
+    // In headless mode the window is invisible and PresentMode::Immediate removes
+    // vsync, so the simulation loop runs as fast as the CPU allows.
+    let mut app = App::new();
+    if headless {
+        app.add_plugins(
+            DefaultPlugins.set(WindowPlugin {
+                primary_window: Some(Window {
+                    visible: false,
+                    present_mode: bevy::window::PresentMode::Immediate,
+                    resolution: (world_w, world_h).into(),
+                    title: "Asteroids (headless)".into(),
+                    ..default()
+                }),
                 ..default()
-            }),
-            ..default()
-        }))
+            })
+        )
+        .insert_resource(bevy::winit::WinitSettings {
+            focused_mode:   bevy::winit::UpdateMode::Continuous,
+            unfocused_mode: bevy::winit::UpdateMode::Continuous,
+        });
+    } else {
+        app.add_plugins(
+            DefaultPlugins.set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Asteroids".into(),
+                    resolution: (world_w, world_h).into(),
+                    resizable: false,
+                    ..default()
+                }),
+                ..default()
+            })
+        );
+    }
+
+    app
         .init_state::<GameState>()
         .insert_resource(Score(0))
         .insert_resource(TotalEnemyScore(0))
@@ -88,6 +128,8 @@ fn main() {
         .insert_resource(RespawnTimer(Timer::from_seconds(RESPAWN_DELAY, TimerMode::Once)))
         .insert_resource(LaserCooldown(Timer::from_seconds(LASER_COOLDOWN, TimerMode::Once)))
         .insert_resource(rl_resource)
+        .insert_resource(sim_config)
+        .init_resource::<collision::SpatialGrid>()
         .add_systems(Startup, game::setup)
         .add_systems(OnEnter(GameState::Playing), game::spawn_wave)
         .add_systems(OnEnter(GameState::Dead), game::on_player_death)
@@ -114,6 +156,13 @@ fn main() {
             )
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
         )
+        // Rebuild the spatial grid once per frame, before any collision checks.
+        .add_systems(
+            Update,
+            collision::build_spatial_grid
+                .after(laser::laser_lifetime)
+                .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
+        )
         .add_systems(
             Update,
             (
@@ -130,6 +179,7 @@ fn main() {
                 pickup::player_pickup_collision,
                 pickup::enemy_pickup_collision,
             )
+                .after(collision::build_spatial_grid)
                 .after(laser::laser_lifetime)
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
         )

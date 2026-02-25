@@ -71,8 +71,8 @@ pub fn asteroid_move(time: Res<Time>, mut query: Query<(&mut Transform, &Velocit
     }
 }
 
-pub fn asteroid_wrap(mut query: Query<&mut Transform, With<Asteroid>>) {
+pub fn asteroid_wrap(config: Res<SimConfig>, mut query: Query<&mut Transform, With<Asteroid>>) {
     for mut transform in &mut query {
-        wrap_position(&mut transform.translation);
+        wrap_position(&mut transform.translation, config.world_w, config.world_h);
     }
 }

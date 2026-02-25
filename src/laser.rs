@@ -38,12 +38,12 @@ pub fn laser_fire(
     }
 }
 
-pub fn laser_move(time: Res<Time>, mut query: Query<(&mut Transform, &Velocity), With<Laser>>) {
+pub fn laser_move(time: Res<Time>, config: Res<SimConfig>, mut query: Query<(&mut Transform, &Velocity), With<Laser>>) {
     let dt = time.delta_secs();
     for (mut transform, vel) in &mut query {
         transform.translation.x += vel.0.x * dt;
         transform.translation.y += vel.0.y * dt;
-        wrap_position(&mut transform.translation);
+        wrap_position(&mut transform.translation, config.world_w, config.world_h);
     }
 }
 

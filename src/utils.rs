@@ -1,26 +1,25 @@
 use bevy::prelude::*;
 use rand::Rng;
-use crate::constants::{WINDOW_WIDTH, WINDOW_HEIGHT};
 
-pub fn wrap_position(pos: &mut Vec3) {
-    let hw = WINDOW_WIDTH / 2.0;
-    let hh = WINDOW_HEIGHT / 2.0;
-    if pos.x >  hw { pos.x -= WINDOW_WIDTH;  }
-    if pos.x < -hw { pos.x += WINDOW_WIDTH;  }
-    if pos.y >  hh { pos.y -= WINDOW_HEIGHT; }
-    if pos.y < -hh { pos.y += WINDOW_HEIGHT; }
+pub fn wrap_position(pos: &mut Vec3, w: f32, h: f32) {
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    if pos.x >  hw { pos.x -= w; }
+    if pos.x < -hw { pos.x += w; }
+    if pos.y >  hh { pos.y -= h; }
+    if pos.y < -hh { pos.y += h; }
 }
 
-pub fn random_edge_position() -> Vec2 {
+pub fn random_edge_position(w: f32, h: f32) -> Vec2 {
     let mut rng = rand::thread_rng();
     let side = rng.gen_range(0..4);
-    let hw = WINDOW_WIDTH / 2.0;
-    let hh = WINDOW_HEIGHT / 2.0;
+    let hw = w / 2.0;
+    let hh = h / 2.0;
     match side {
-        0 => Vec2::new(rng.gen_range(-hw..hw), hh),
+        0 => Vec2::new(rng.gen_range(-hw..hw),  hh),
         1 => Vec2::new(rng.gen_range(-hw..hw), -hh),
         2 => Vec2::new(-hw, rng.gen_range(-hh..hh)),
-        _ => Vec2::new(hw, rng.gen_range(-hh..hh)),
+        _ => Vec2::new( hw, rng.gen_range(-hh..hh)),
     }
 }
 
