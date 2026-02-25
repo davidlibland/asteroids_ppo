@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use crate::constants::*;
 use crate::components::*;
-use crate::utils::random_velocity;
+use crate::utils::{random_edge_position, random_velocity};
 use crate::rl::{RLResource, Trajectory, validate_trajectory};
 use crate::asteroid::spawn_asteroid;
 use crate::pickup::maybe_spawn_pickup;
@@ -65,6 +65,12 @@ pub fn laser_asteroid_collision(
                     AsteroidSize::Small => {
                         commands.entity(ast_entity).despawn();
                         maybe_spawn_pickup(&mut commands, &mut meshes, &mut materials, pos, vel_base * 15.0);
+                        // If we're already under the minimum asteroid count, spawn a new one to maintain challenge
+                        let count = MIN_ASTEROIDS.saturating_sub(n_asteroids - 1); // +1 because we've already despawned one asteroid
+                        for _ in 0..count {
+                            spawn_asteroid(&mut commands, &mut meshes, &mut materials,
+                                AsteroidSize::Large, random_edge_position(), random_velocity(ASTEROID_LARGE_SPEED));
+                        }
                         ASTEROID_SMALL_POINTS
                     }
                 };

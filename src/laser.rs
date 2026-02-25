@@ -8,14 +8,14 @@ pub fn laser_fire(
     keyboard: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut cooldown: ResMut<LaserCooldown>,
-    rapid_fire: Res<PlayerRapidFire>,
-    ship_query: Query<&Transform, With<PlayerShip>>,
+    ship_query: Query<(&Transform, &ActivePowerups), With<PlayerShip>>,
     state: Res<State<GameState>>,
 ) {
     cooldown.0.tick(time.delta());
     if *state.get() != GameState::Playing { return; }
-    let Ok(ship_transform) = ship_query.get_single() else { return };
-    let can_fire = if rapid_fire.0 > 0.0 {
+    let Ok((ship_transform, powerups)) = ship_query.get_single() else { return };
+    let has_rapid_fire = (powerups.flags & POWERUP_BIT_RAPID_FIRE) != 0;
+    let can_fire = if has_rapid_fire {
         cooldown.0.elapsed_secs() >= RAPID_FIRE_COOLDOWN
     } else {
         cooldown.0.finished()

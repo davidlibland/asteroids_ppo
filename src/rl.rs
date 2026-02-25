@@ -15,13 +15,14 @@ use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
 use crate::constants::*;
-use crate::components::{Asteroid, EnemyShip, PlayerShip, Velocity};
+use crate::components::{ActivePowerups, Asteroid, EnemyShip, PlayerShip, Velocity, POWERUP_BIT_RAPID_FIRE};
 
 // Constants:
 
 const USE_VALUE_NET: bool = true;
 const USE_PPO_CLIP: bool = true;
 const PPO_EPSILON: f32 = 0.2;
+const MODEL_DIR: &str = "asteroids_rl_model";
 
 // --- Trajectory Types ---
 
@@ -30,12 +31,15 @@ const PPO_EPSILON: f32 = 0.2;
 pub enum SpaceObjectKind {
     Ship,
     Asteroid,
+    Gold,
+    PowerUp,
 }
 
 #[allow(dead_code)]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ShipState {
     pub vel: f32,
+    pub powerup: u8, // bitfield: 1 = rapid fire active, 2 = reserved for future
     pub objects: Vec<SpaceObject>,
 }
 
@@ -186,6 +190,96 @@ pub fn next_run_dir(base: &str) -> String {
     format!("{}/run_{:03}", base, max + 1)
 }
 
+/// Save the policy and value nets (and their Adam optimizer states) to `MODEL_DIR`.
+/// Errors are printed to stderr but are not fatal — the game keeps running.
+pub fn save_rlinner(inner: &RLInner) {
+    use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
+    use std::path::PathBuf;
+    let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
+    fs::create_dir_all(MODEL_DIR).ok();
+    if let Some(net) = &inner.policy_net {
+        if let Err(e) = net.clone().save_file(format!("{MODEL_DIR}/policy"), &recorder) {
+            eprintln!("[rl] Failed to save policy net: {e}");
+        }
+    }
+    if let Some(net) = &inner.value_net {
+        if let Err(e) = net.clone().save_file(format!("{MODEL_DIR}/value"), &recorder) {
+            eprintln!("[rl] Failed to save value net: {e}");
+        }
+    }
+    if let Err(e) = Recorder::<TrainBackend>::record(
+        &recorder,
+        inner.policy_optim.to_record(),
+        PathBuf::from(format!("{MODEL_DIR}/policy_optim")),
+    ) {
+        eprintln!("[rl] Failed to save policy optim: {e}");
+    }
+    if let Err(e) = Recorder::<TrainBackend>::record(
+        &recorder,
+        inner.value_optim.to_record(),
+        PathBuf::from(format!("{MODEL_DIR}/value_optim")),
+    ) {
+        eprintln!("[rl] Failed to save value optim: {e}");
+    }
+}
+
+/// Try to load previously saved nets and optimizer states from `MODEL_DIR` into `inner`.
+/// If a file is missing or corrupt, the freshly-initialised value already in `inner`
+/// is left in place and the failure is printed to stderr.
+pub fn try_load_rlinner(inner: &mut RLInner) {
+    use burn::optim::AdamConfig;
+    use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
+    use std::path::PathBuf;
+    let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
+    let device: <TrainBackend as Backend>::Device = Default::default();
+
+    match RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM)
+        .load_file(format!("{MODEL_DIR}/policy"), &recorder, &device)
+    {
+        Ok(net) => {
+            inner.policy_net = Some(net);
+            println!("[rl] Loaded policy net from {MODEL_DIR}/policy.bin");
+        }
+        Err(e) => eprintln!("[rl] Could not load policy net (starting fresh): {e}"),
+    }
+
+    match RLNet::<TrainBackend>::new(&device, 1)
+        .load_file(format!("{MODEL_DIR}/value"), &recorder, &device)
+    {
+        Ok(net) => {
+            inner.value_net = Some(net);
+            println!("[rl] Loaded value net from {MODEL_DIR}/value.bin");
+        }
+        Err(e) => eprintln!("[rl] Could not load value net (starting fresh): {e}"),
+    }
+
+    match Recorder::<TrainBackend>::load(
+        &recorder,
+        PathBuf::from(format!("{MODEL_DIR}/policy_optim")),
+        &device,
+    ) {
+        Ok(record) => {
+            let old = std::mem::replace(&mut inner.policy_optim, AdamConfig::new().init());
+            inner.policy_optim = old.load_record(record);
+            println!("[rl] Loaded policy optim from {MODEL_DIR}/policy_optim.bin");
+        }
+        Err(e) => eprintln!("[rl] Could not load policy optim (starting fresh): {e}"),
+    }
+
+    match Recorder::<TrainBackend>::load(
+        &recorder,
+        PathBuf::from(format!("{MODEL_DIR}/value_optim")),
+        &device,
+    ) {
+        Ok(record) => {
+            let old = std::mem::replace(&mut inner.value_optim, AdamConfig::new().init());
+            inner.value_optim = old.load_record(record);
+            println!("[rl] Loaded value optim from {MODEL_DIR}/value_optim.bin");
+        }
+        Err(e) => eprintln!("[rl] Could not load value optim (starting fresh): {e}"),
+    }
+}
+
 /// Sample an index from a slice of raw logits using the softmax distribution.
 pub fn softmax_sample(logits: &[f32], rng: &mut impl Rng) -> usize {
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -242,17 +336,45 @@ where
     indices[..k.min(v.len())].iter().map(|&i| &v[i]).collect()
 }
 
+/// Flatten a [`ShipState`] into the fixed-length input vector fed to the policy network.
+///
+/// **Layout** — each row corresponds to one nearby object; there are `NET_NUM_OBJECTS`
+/// rows, zero-padded if fewer objects are visible.  Within each row:
+///
+/// | index | meaning                          |
+/// |-------|----------------------------------|
+/// | 0–1   | relative position (x, y) of the object in ship-local frame |
+/// | 2–3   | velocity (x, y) of the object in ship-local frame |
+/// | 4     | own speed (scalar)               |
+/// | 5     | rapid-fire active? (0.0 or 1.0)  |
+/// | 6     | reserved powerup bit (0.0 or 1.0) |
+/// | 7–10  | one-hot object kind (Ship, Asteroid, Gold, PowerUp) |
+///
+/// Total per-row width = `NET_INPUT_DIM` (currently 11).
+///
+/// **Adding a new powerup** — append its bit as a new float to each row, then bump
+/// `NET_INPUT_DIM` in `constants.rs` by 1.  ⚠ This invalidates saved model weights.
+/// See the [`ActivePowerups`] doc block in `components.rs` for the full checklist.
 pub fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
     let closest_objects = smallest_by_key(&state.objects, NET_NUM_OBJECTS, |o| {
         let dx = o.pos.x;
         let dy = o.pos.y;
         ordered_float::OrderedFloat(dx * dx + dy * dy)
     });
+    let one_hot_kind = |kind: SpaceObjectKind| match kind {
+        SpaceObjectKind::Ship => [1.0, 0.0, 0.0, 0.0],
+        SpaceObjectKind::Asteroid => [0.0, 1.0, 0.0, 0.0],
+        SpaceObjectKind::Gold => [0.0, 0.0, 1.0, 0.0],
+        SpaceObjectKind::PowerUp => [0.0, 0.0, 0.0, 1.0],
+    };
+    // Layout (must match NET_INPUT_DIM = 11):
+    //   pos(2) + vel(2) + own_speed(1) + powerup_bits(2) + one_hot_kind(4)
+    let powerup_rapid  = ((state.powerup & POWERUP_BIT_RAPID_FIRE) != 0) as u8 as f32;
+    let powerup_reserv = ((state.powerup >> 1) & 1) as f32;
     let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects.iter().map(|o|
         [o.pos.x, o.pos.y, o.vel.x, o.vel.y, state.vel,
-            match o.kind { SpaceObjectKind::Ship => 1.0, SpaceObjectKind::Asteroid => 0.0 },
-            match o.kind { SpaceObjectKind::Ship => 0.0, SpaceObjectKind::Asteroid => 1.0 }
-        ]
+         powerup_rapid, powerup_reserv,
+         one_hot_kind(o.kind)[0], one_hot_kind(o.kind)[1], one_hot_kind(o.kind)[2], one_hot_kind(o.kind)[3]]
     ).collect();
     let mut padded = closest_states;
     while padded.len() < NET_NUM_OBJECTS {
@@ -498,6 +620,7 @@ pub fn spawn_training_thread(
                         &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
                         DEATH_SGD_STEPS,
                     );
+                    save_rlinner(&inner);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -521,7 +644,7 @@ pub fn spawn_training_thread(
 pub fn record_trajectories(
     rl: Res<RLResource>,
     mut param_set: ParamSet<(
-        Query<(Entity, &Transform, &Velocity, &mut Trajectory), With<EnemyShip>>,
+        Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
     )>,
     player_query: Query<(&Transform, &Velocity), With<PlayerShip>>,
@@ -547,7 +670,7 @@ pub fn record_trajectories(
         .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
         .collect();
 
-    for (entity, tf, vel_comp, mut traj) in param_set.p0().iter_mut() {
+    for (entity, tf, vel_comp, mut traj, ship_powerups) in param_set.p0().iter_mut() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
         let ship_dir = tf.rotation * Vec3::Y;
@@ -589,7 +712,7 @@ pub fn record_trajectories(
             ordered_float::OrderedFloat(dx * dx + dy * dy)
         }).into_iter().cloned().collect();
 
-        let state = ShipState { vel: ship_vel.length(), objects: closest_objects };
+        let state = ShipState { vel: ship_vel.length(), powerup: ship_powerups.flags, objects: closest_objects };
         let flat_state = state_to_flat_vector(&state);
         let reward = 0i32;
 

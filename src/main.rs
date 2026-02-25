@@ -45,20 +45,23 @@ fn main() {
         }
     }
 
-    // Shared inference weights: training thread writes, game thread reads.
-    let initial_inference = policy_net.valid();
-    let inference_policy: Arc<Mutex<RLNet<AiBackend>>> = Arc::new(Mutex::new(initial_inference));
-
-    // Bounded channel: game thread sends trajectories, training thread processes them.
-    // Capacity of 64 means at most 64 unprocessed deaths queued before we start dropping.
-    let (traj_tx, traj_rx) = std::sync::mpsc::sync_channel::<rl::Trajectory>(64);
-
-    let inner = RLInner {
+    // Build RLInner with fresh nets, then try to overwrite them with saved weights.
+    let mut inner = RLInner {
         policy_net: Some(policy_net),
         value_net:  Some(value_net),
         policy_optim: policy_optimizer,
         value_optim:  value_optimizer,
     };
+    rl::try_load_rlinner(&mut inner);
+
+    // Shared inference weights: seed from whatever policy is now in inner
+    // (freshly initialised or just loaded from disk).
+    let initial_inference = inner.policy_net.as_ref().unwrap().valid();
+    let inference_policy: Arc<Mutex<RLNet<AiBackend>>> = Arc::new(Mutex::new(initial_inference));
+
+    // Bounded channel: game thread sends trajectories, training thread processes them.
+    // Capacity of 64 means at most 64 unprocessed deaths queued before we start dropping.
+    let (traj_tx, traj_rx) = std::sync::mpsc::sync_channel::<rl::Trajectory>(64);
 
     rl::spawn_training_thread(inner, data_buffer, traj_rx, Arc::clone(&inference_policy), log_dir);
 
@@ -85,7 +88,6 @@ fn main() {
         .insert_resource(WaveCount(0))
         .insert_resource(RespawnTimer(Timer::from_seconds(RESPAWN_DELAY, TimerMode::Once)))
         .insert_resource(LaserCooldown(Timer::from_seconds(LASER_COOLDOWN, TimerMode::Once)))
-        .insert_resource(PlayerRapidFire::default())
         .insert_resource(rl_resource)
         .add_systems(Startup, game::setup)
         .add_systems(OnEnter(GameState::Playing), game::spawn_wave)
@@ -106,10 +108,9 @@ fn main() {
                 ship::ship_move,
                 enemy::enemy_ship_fire,
                 enemy::spawn_enemies,
-                enemy::enemy_rapid_fire_tick,
                 pickup::pickup_move,
                 pickup::pickup_rotate,
-                pickup::player_rapid_fire_tick,
+                pickup::ship_powerup_tick,
             )
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
         )

@@ -23,6 +23,7 @@ pub fn spawn_enemy_ship(
         EnemyShip,
         EnemyAI,
         EnemyScore(0),
+        ActivePowerups::default(),
         EnemyFireCooldown(Timer::from_seconds(cooldown_secs, TimerMode::Repeating)),
         Trajectory::new(),
         Velocity(vel),
@@ -31,24 +32,6 @@ pub fn spawn_enemy_ship(
         Transform::from_translation(pos.extend(0.0))
             .with_rotation(Quat::from_rotation_z(angle)),
     ));
-}
-
-/// Ticks down rapid-fire duration on enemies; restores normal cooldown when it expires.
-pub fn enemy_rapid_fire_tick(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut query: Query<(Entity, &mut EnemyRapidFire, &mut EnemyFireCooldown)>,
-) {
-    let dt = time.delta_secs();
-    let mut rng = rand::thread_rng();
-    for (entity, mut rf, mut cooldown) in &mut query {
-        rf.0 -= dt;
-        if rf.0 <= 0.0 {
-            let normal_secs = rng.gen_range(ENEMY_FIRE_COOLDOWN_MIN..ENEMY_FIRE_COOLDOWN_MAX);
-            *cooldown = EnemyFireCooldown(Timer::from_seconds(normal_secs, TimerMode::Repeating));
-            commands.entity(entity).remove::<EnemyRapidFire>();
-        }
-    }
 }
 
 pub fn spawn_enemies(

@@ -17,11 +17,12 @@ pub const ASTEROID_SMALL_RADIUS: f32 = 10.0;
 pub const ASTEROID_LARGE_SPEED: f32 = 0.0;
 pub const ASTEROID_MEDIUM_SPEED: f32 = 5.0;
 pub const ASTEROID_SMALL_SPEED: f32 = 10.0;
-pub const ASTEROID_LARGE_POINTS: u32 = 100;
-pub const ASTEROID_MEDIUM_POINTS: u32 = 25;
+pub const ASTEROID_LARGE_POINTS: u32 = 20;
+pub const ASTEROID_MEDIUM_POINTS: u32 = 10;
 pub const ASTEROID_SMALL_POINTS: u32 = 5;
 pub const INITIAL_ASTEROIDS: u32 = 4;
-pub const MAX_ASTEROIDS: usize = 25;
+pub const MAX_ASTEROIDS: usize = 50;
+pub const MIN_ASTEROIDS: usize = 5;
 pub const INITIAL_ENEMY_SHIPS: u32 = 4;
 pub const ENEMY_SHIP_POINTS: u32 = 200;
 pub const ENEMY_SHIP_SPEED: f32 = 120.0;
@@ -30,7 +31,7 @@ pub const ENEMY_FIRE_COOLDOWN_MIN: f32 = 1.5;
 pub const ENEMY_FIRE_COOLDOWN_MAX: f32 = 3.0;
 
 // Pickups
-pub const GOLD_POINTS: u32 = 500;
+pub const GOLD_POINTS: u32 = 200;
 pub const PICKUP_RADIUS: f32 = 12.0;
 pub const SMALL_ASTEROID_PICKUP_CHANCE: f32 = 0.3;
 pub const RAPID_FIRE_DURATION: f32 = 8.0;
@@ -38,7 +39,7 @@ pub const RAPID_FIRE_COOLDOWN: f32 = 0.08;
 
 // Policy network architecture dimensions
 pub const NET_NUM_OBJECTS: usize = 1;
-pub const NET_INPUT_DIM: usize = 7;
+pub const NET_INPUT_DIM: usize = 11; // 1 (own speed) + 2 (power status) + 2 (pos) + 2 (vel) + 4 (one-hot kind)
 pub const NET_HIDDEN_DIM: usize = 32;
 pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
 
@@ -46,7 +47,7 @@ pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
 pub const GAE_LAMBDA: f32 = 0.95;
 pub const ENTROPY_COEFF: f32 = 0.01;
 pub const DISCOUNT_FACTOR: f32 = 0.5;
-pub const DEALTH_PENALTY: i32 = -25;
+pub const DEALTH_PENALTY: i32 = -200;
 pub const MAX_TRAJECTORY_LENGTH: usize = 1000;
 pub const FRAME_SGD_STEPS: usize = 16;
 pub const DEATH_SGD_STEPS: usize = 128;

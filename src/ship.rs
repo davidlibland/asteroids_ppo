@@ -25,6 +25,7 @@ pub fn spawn_ship(commands: &mut Commands) {
     commands.spawn((
         Ship,
         PlayerShip,
+        ActivePowerups::default(),
         Velocity(Vec2::ZERO),
         NeedsShipMesh,
         ShipColor(Color::linear_rgb(0.2, 0.2, 1.0)),
@@ -42,6 +43,7 @@ pub fn spawn_ship_with_mesh(
     commands.spawn((
         Ship,
         PlayerShip,
+        ActivePowerups::default(),
         Velocity(Vec2::ZERO),
         Mesh2d(meshes.add(ship_mesh)),
         MeshMaterial2d(materials.add(ColorMaterial::from(Color::linear_rgb(0.2, 0.2, 1.0)))),

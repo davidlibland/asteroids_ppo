@@ -63,10 +63,41 @@ pub fn pickup_rotate(time: Res<Time>, mut query: Query<&mut Transform, With<Powe
     }
 }
 
-/// Ticks down the player's rapid-fire timer.
-pub fn player_rapid_fire_tick(time: Res<Time>, mut rapid_fire: ResMut<PlayerRapidFire>) {
-    if rapid_fire.0 > 0.0 {
-        rapid_fire.0 = (rapid_fire.0 - time.delta_secs()).max(0.0);
+/// Ticks all active powerup timers on every ship; clears bits whose timers reach zero.
+///
+/// This is the single place where powerup *expiry* side-effects are handled.  The
+/// generic part (decrement → clear) runs for all bits automatically.  Powerup-specific
+/// cleanup lives in the named blocks below (currently just rapid-fire cooldown reset).
+///
+/// When adding a new powerup, add a corresponding `let foo_expired = …` block here
+/// and apply whatever cleanup the powerup needs on expiry.  See the [`ActivePowerups`]
+/// doc block in `components.rs` for the full checklist.
+pub fn ship_powerup_tick(
+    time: Res<Time>,
+    mut query: Query<(&mut ActivePowerups, Option<&mut EnemyFireCooldown>)>,
+) {
+    let dt = time.delta_secs();
+    let mut rng = rand::thread_rng();
+    for (mut powerups, maybe_cooldown) in &mut query {
+        let prev_flags = powerups.flags;
+        for bit in 0..8u8 {
+            if powerups.flags & (1 << bit) != 0 {
+                powerups.timers[bit as usize] -= dt;
+                if powerups.timers[bit as usize] <= 0.0 {
+                    powerups.timers[bit as usize] = 0.0;
+                    powerups.flags &= !(1 << bit);
+                }
+            }
+        }
+        // Side-effect: restore enemy fire-cooldown when rapid fire expires.
+        let rapid_expired = (prev_flags & POWERUP_BIT_RAPID_FIRE) != 0
+            && (powerups.flags & POWERUP_BIT_RAPID_FIRE) == 0;
+        if rapid_expired {
+            if let Some(mut cooldown) = maybe_cooldown {
+                let normal_secs = rng.gen_range(ENEMY_FIRE_COOLDOWN_MIN..ENEMY_FIRE_COOLDOWN_MAX);
+                *cooldown = EnemyFireCooldown(Timer::from_seconds(normal_secs, TimerMode::Repeating));
+            }
+        }
     }
 }
 
@@ -74,13 +105,12 @@ pub fn player_rapid_fire_tick(time: Res<Time>, mut rapid_fire: ResMut<PlayerRapi
 pub fn player_pickup_collision(
     mut commands: Commands,
     mut score: ResMut<Score>,
-    mut rapid_fire: ResMut<PlayerRapidFire>,
     mut laser_cooldown: ResMut<LaserCooldown>,
     gold_query: Query<(Entity, &Transform), With<Gold>>,
     powerup_query: Query<(Entity, &Transform, &Powerup)>,
-    ship_query: Query<&Transform, (With<PlayerShip>, Without<NeedsShipMesh>)>,
+    mut ship_query: Query<(&Transform, &mut ActivePowerups), (With<PlayerShip>, Without<NeedsShipMesh>)>,
 ) {
-    let Ok(ship_tf) = ship_query.get_single() else { return };
+    let Ok((ship_tf, mut ship_powerups)) = ship_query.get_single_mut() else { return };
     let spos = ship_tf.translation.truncate();
 
     for (gold_entity, gold_tf) in &gold_query {
@@ -94,7 +124,9 @@ pub fn player_pickup_collision(
         if spos.distance(powerup_tf.translation.truncate()) < PICKUP_RADIUS {
             match powerup.kind {
                 PowerupType::RapidFire => {
-                    rapid_fire.0 = RAPID_FIRE_DURATION;
+                    let bit = POWERUP_BIT_RAPID_FIRE.trailing_zeros() as usize;
+                    ship_powerups.flags |= POWERUP_BIT_RAPID_FIRE;
+                    ship_powerups.timers[bit] = RAPID_FIRE_DURATION;
                     laser_cooldown.0.reset();
                 }
             }
@@ -109,12 +141,15 @@ pub fn enemy_pickup_collision(
     mut tot_enemy_score: ResMut<TotalEnemyScore>,
     gold_query: Query<(Entity, &Transform), With<Gold>>,
     powerup_query: Query<(Entity, &Transform, &Powerup)>,
-    mut enemy_query: Query<(Entity, &Transform, &mut EnemyScore, &mut EnemyFireCooldown), With<EnemyShip>>,
+    mut enemy_query: Query<
+        (&Transform, &mut EnemyScore, &mut EnemyFireCooldown, &mut ActivePowerups),
+        With<EnemyShip>,
+    >,
 ) {
     let mut claimed_gold: HashSet<Entity> = HashSet::new();
     let mut claimed_powerups: HashSet<Entity> = HashSet::new();
 
-    for (enemy_entity, enemy_tf, mut enemy_score, mut fire_cooldown) in &mut enemy_query {
+    for (enemy_tf, mut enemy_score, mut fire_cooldown, mut enemy_powerups) in &mut enemy_query {
         let epos = enemy_tf.translation.truncate();
 
         for (gold_entity, gold_tf) in &gold_query {
@@ -133,10 +168,12 @@ pub fn enemy_pickup_collision(
                 claimed_powerups.insert(powerup_entity);
                 match powerup.kind {
                     PowerupType::RapidFire => {
+                        let bit = POWERUP_BIT_RAPID_FIRE.trailing_zeros() as usize;
+                        enemy_powerups.flags |= POWERUP_BIT_RAPID_FIRE;
+                        enemy_powerups.timers[bit] = RAPID_FIRE_DURATION;
                         *fire_cooldown = EnemyFireCooldown(
                             Timer::from_seconds(RAPID_FIRE_COOLDOWN, TimerMode::Repeating),
                         );
-                        commands.entity(enemy_entity).insert(EnemyRapidFire(RAPID_FIRE_DURATION));
                     }
                 }
                 commands.entity(powerup_entity).despawn();
