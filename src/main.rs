@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use burn::tensor::backend::Backend;
 use burn::module::AutodiffModule;
 use burn::optim::AdamConfig;
+use std::sync::atomic::AtomicUsize;
 
 use constants::*;
 use components::*;
@@ -46,6 +47,7 @@ fn main() {
     let initial_inference = inner.policy_net.as_ref().unwrap().valid();
     let inference_policy: std::sync::Arc<std::sync::Mutex<RLNet<AiBackend>>> =
         std::sync::Arc::new(std::sync::Mutex::new(initial_inference));
+    let net_generation = std::sync::Arc::new(AtomicUsize::new(0));
 
     // Bounded channel: game thread sends trajectories, training thread processes them.
     // Capacity of 64 means at most 64 unprocessed deaths queued before we start dropping.
@@ -56,12 +58,14 @@ fn main() {
         setup.data_buffer,
         traj_rx,
         std::sync::Arc::clone(&inference_policy),
+        std::sync::Arc::clone(&net_generation),
         setup.run_dir,
         setup.initial_step,
     );
 
     let rl_resource = RLResource {
         inference_policy,
+        net_generation,
         traj_tx,
         device,
     };

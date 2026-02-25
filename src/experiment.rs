@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use bincode;
 
 use crate::rl::{RLInner, StateActionReward};
 
@@ -71,16 +72,16 @@ fn find_highest_run_id() -> Option<u32> {
 /// missing, unparseable, or the nets fail to load.  The check is all-or-nothing:
 /// `inner` is only mutated when all components load successfully.
 fn try_resume(dir: &str, inner: &mut RLInner) -> Option<RunSetup> {
-    let traj_path = format!("{dir}/trajectory_data.yaml");
+    let traj_path = format!("{dir}/trajectory_data.bin");
     let step_path = format!("{dir}/step.txt");
 
-    // Bail early if text files are absent — avoids touching inner at all.
+    // Bail early if files are absent — avoids touching inner at all.
     if !Path::new(&traj_path).exists() || !Path::new(&step_path).exists() {
         return None;
     }
 
-    let raw = fs::read_to_string(&traj_path).ok()?;
-    let traj_list: Vec<StateActionReward> = serde_yaml::from_str(&raw).ok()?;
+    let raw = fs::read(&traj_path).ok()?;
+    let traj_list: Vec<StateActionReward> = bincode::deserialize(&raw).ok()?;
     let step_str = fs::read_to_string(&step_path).ok()?;
     let initial_step: usize = step_str.trim().parse().ok()?;
 

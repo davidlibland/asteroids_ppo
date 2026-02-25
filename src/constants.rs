@@ -53,6 +53,6 @@ pub const DEALTH_PENALTY: i32 = -200;
 pub const POWERUP_REWARD: i32 = 50;
 pub const MAX_TRAJECTORY_LENGTH: usize = 10_000;
 pub const FRAME_SGD_STEPS: usize = 16;
-pub const DEATH_SGD_STEPS: usize = 128;
+pub const DEATH_SGD_STEPS: usize = 64;
 pub const LEARNING_RATE: f64 = 3e-4;
 pub const BATCH_SIZE: usize = 1024;

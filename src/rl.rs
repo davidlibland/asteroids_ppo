@@ -9,6 +9,7 @@ use burn::optim::adaptor::OptimizerAdaptor;
 use burn::tensor::{TensorData, activation::log_softmax, activation::silu};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, Receiver};
 use std::time::Duration;
 use tensorboard_rs::summary_writer::SummaryWriter;
@@ -204,6 +205,9 @@ pub struct RLInner {
 pub struct RLResource {
     /// Latest policy weights in inference mode; updated by training thread.
     pub inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    /// Incremented by the training thread each time inference weights are refreshed.
+    /// The game thread uses this to skip cloning the model on frames with no update.
+    pub net_generation: Arc<AtomicUsize>,
     /// Non-blocking send: trajectories are dropped if the channel is full.
     pub traj_tx: SyncSender<Trajectory>,
     pub device: <AiBackend as Backend>::Device,
@@ -249,9 +253,9 @@ pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDe
         eprintln!("[rl] Failed to save step counter: {e}");
     }
     // Trajectory replay buffer — keeps warm-start experience across restarts.
-    match serde_yaml::to_string(data_buffer) {
-        Ok(yaml) => {
-            if let Err(e) = fs::write(format!("{dir}/trajectory_data.yaml"), yaml) {
+    match bincode::serialize(data_buffer) {
+        Ok(bytes) => {
+            if let Err(e) = fs::write(format!("{dir}/trajectory_data.bin"), bytes) {
                 eprintln!("[rl] Failed to save trajectory data: {e}");
             }
         }
@@ -491,31 +495,25 @@ fn process_trajectory_on_thread(
     writer.add_scalar("reward", total_return, step);
 }
 
-/// Accumulator for per-batch training diagnostics.  Totals are summed each step
-/// and flushed (averaged) to TensorBoard at the existing 100-step log interval,
-/// then reset.  This avoids any I/O on hot-path steps.
+/// Accumulator for per-batch advantage diagnostics.  Advantage stats are summed
+/// each step (already on CPU) and flushed (averaged) to TensorBoard at the
+/// 100-step log interval.  Ratio stats require tensor materialisation so they are
+/// written directly at the log boundary without accumulation.
 struct StepStats {
-    ratio_sum:        f64,
-    frac_clipped_sum: f64,
-    frac_no_grad_sum: f64,
-    adv_mean_sum:     f64,
-    adv_std_sum:      f64,
-    n_batches:        usize,
+    adv_mean_sum: f64,
+    adv_std_sum:  f64,
+    n_batches:    usize,
 }
 
 impl StepStats {
     fn new() -> Self {
-        Self { ratio_sum: 0.0, frac_clipped_sum: 0.0, frac_no_grad_sum: 0.0,
-               adv_mean_sum: 0.0, adv_std_sum: 0.0, n_batches: 0 }
+        Self { adv_mean_sum: 0.0, adv_std_sum: 0.0, n_batches: 0 }
     }
     fn flush(&mut self, writer: &mut SummaryWriter, step: usize) {
         if self.n_batches == 0 { return; }
         let n = self.n_batches as f64;
-        writer.add_scalar("train/mean_ratio",     (self.ratio_sum        / n) as f32, step);
-        writer.add_scalar("train/frac_clipped",   (self.frac_clipped_sum / n) as f32, step);
-        writer.add_scalar("train/frac_no_grad",   (self.frac_no_grad_sum / n) as f32, step);
-        writer.add_scalar("train/advantage_mean", (self.adv_mean_sum     / n) as f32, step);
-        writer.add_scalar("train/advantage_std",  (self.adv_std_sum      / n) as f32, step);
+        writer.add_scalar("train/advantage_mean", (self.adv_mean_sum / n) as f32, step);
+        writer.add_scalar("train/advantage_std",  (self.adv_std_sum  / n) as f32, step);
         *self = Self::new();
     }
 }
@@ -603,32 +601,35 @@ fn train_steps_on_thread(
             let pure_loss = if USE_PPO_CLIP {
                 let ratio = (log_prob - old_log_probs).exp();
 
-                // --- Diagnostic stats (every step, I/O only at log interval) ---
-                // Clone before ratio is consumed; NdArray is CPU so this is cheap.
-                let ratio_vals: Vec<f32> = ratio.clone().into_data().into_vec().unwrap();
-                let n = ratio_vals.len() as f64;
-                let mean_ratio = ratio_vals.iter().map(|&r| r as f64).sum::<f64>() / n;
-                let frac_clipped = ratio_vals.iter()
-                    .filter(|&&r| r < 1.0 - PPO_EPSILON || r > 1.0 + PPO_EPSILON)
-                    .count() as f64 / n;
-                // Clip is only binding when the advantage and the excess ratio have the
-                // same sign (the min in PPO selects the clipped branch).
-                let frac_no_grad = ratio_vals.iter().zip(raw_advantages.iter())
-                    .filter(|&(&r, &a)| (r > 1.0 + PPO_EPSILON && a > 0.0)
-                                     || (r < 1.0 - PPO_EPSILON && a < 0.0))
-                    .count() as f64 / n;
+                // Advantage stats: raw_advantages is already a CPU Vec, accumulate every step.
                 let adv_mean = raw_advantages.iter().map(|&x| x as f64).sum::<f64>()
                                / raw_advantages.len() as f64;
                 let adv_var  = raw_advantages.iter()
                                .map(|&x| (x as f64 - adv_mean).powi(2))
                                .sum::<f64>() / raw_advantages.len() as f64;
-                stats.ratio_sum        += mean_ratio;
-                stats.frac_clipped_sum += frac_clipped;
-                stats.frac_no_grad_sum += frac_no_grad;
-                stats.adv_mean_sum     += adv_mean;
-                stats.adv_std_sum      += adv_var.sqrt();
-                stats.n_batches        += 1;
-                // --- end diagnostics ---
+                stats.adv_mean_sum += adv_mean;
+                stats.adv_std_sum  += adv_var.sqrt();
+                stats.n_batches    += 1;
+
+                // Ratio stats: only materialise the tensor at the log boundary to avoid
+                // a per-step tensor copy on every one of the 16+ gradient steps per frame.
+                if *step % 100 == 0 {
+                    let ratio_vals: Vec<f32> = ratio.clone().into_data().into_vec().unwrap();
+                    let n = ratio_vals.len() as f64;
+                    let mean_ratio = ratio_vals.iter().map(|&r| r as f64).sum::<f64>() / n;
+                    // Clip is only binding when the advantage and the excess ratio have the
+                    // same sign (the min in PPO selects the clipped branch).
+                    let frac_clipped = ratio_vals.iter()
+                        .filter(|&&r| r < 1.0 - PPO_EPSILON || r > 1.0 + PPO_EPSILON)
+                        .count() as f64 / n;
+                    let frac_no_grad = ratio_vals.iter().zip(raw_advantages.iter())
+                        .filter(|&(&r, &a)| (r > 1.0 + PPO_EPSILON && a > 0.0)
+                                         || (r < 1.0 - PPO_EPSILON && a < 0.0))
+                        .count() as f64 / n;
+                    writer.add_scalar("train/mean_ratio",   mean_ratio   as f32, *step);
+                    writer.add_scalar("train/frac_clipped", frac_clipped as f32, *step);
+                    writer.add_scalar("train/frac_no_grad", frac_no_grad as f32, *step);
+                }
 
                 let clipped_ratio = ratio.clone().clamp(1.0-PPO_EPSILON, 1.0+PPO_EPSILON);
                 let clipped_product = (ratio*advantage_tensor.clone()).min_pair( clipped_ratio.clone() * advantage_tensor.clone());
@@ -666,6 +667,7 @@ pub fn spawn_training_thread(
     data_buffer: VecDeque<StateActionReward>,
     traj_rx: Receiver<Trajectory>,
     inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    net_generation: Arc<AtomicUsize>,
     run_dir: String,
     initial_step: usize,
 ) -> std::thread::JoinHandle<()> {
@@ -688,9 +690,12 @@ pub fn spawn_training_thread(
                         &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
                         DEATH_SGD_STEPS, &mut stats,
                     );
-                    save_rlinner(&inner, &run_dir, step, &data_buffer);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    // Game has exited — save everything and shut down.
+                    save_rlinner(&inner, &run_dir, step, &data_buffer);
+                    break;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
 
@@ -700,9 +705,11 @@ pub fn spawn_training_thread(
                 FRAME_SGD_STEPS, &mut stats,
             );
 
-            // Push fresh inference weights after each loop iteration.
+            // Push fresh inference weights and bump the generation counter so the
+            // game thread knows to clone the updated model on its next frame.
             let updated = inner.policy_net.as_ref().unwrap().valid();
             *inference_policy.lock().unwrap() = updated;
+            net_generation.fetch_add(1, Ordering::Relaxed);
         }
     })
 }
@@ -719,6 +726,7 @@ fn log_softmax_cpu(logits: &[f32]) -> Vec<f32> {
 
 pub fn record_trajectories(
     rl: Res<RLResource>,
+    mut local: Local<(usize, Option<RLNet<AiBackend>>)>,
     mut param_set: ParamSet<(
         Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups, &EnemyFireCooldown), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
@@ -727,8 +735,14 @@ pub fn record_trajectories(
     asteroid_query: Query<(&Transform, &Velocity), With<Asteroid>>,
 ) {
     let mut rng = rand::thread_rng();
-    // Clone the inference net once per frame (small model, fast clone).
-    let inference_net: RLNet<AiBackend> = rl.inference_policy.lock().unwrap().clone();
+
+    // Only clone the inference net when the training thread has pushed new weights.
+    let current_gen = rl.net_generation.load(Ordering::Relaxed);
+    if local.1.is_none() || local.0 != current_gen {
+        local.1 = Some(rl.inference_policy.lock().unwrap().clone());
+        local.0 = current_gen;
+    }
+    let inference_net = local.1.as_ref().unwrap();
 
     // Immutable world snapshot collected into Vecs to release the borrow before p0.
     let enemy_ships: Vec<(Entity, Vec2, Vec2)> = param_set.p1()
@@ -746,7 +760,10 @@ pub fn record_trajectories(
         .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
         .collect();
 
-    for (entity, tf, vel_comp, mut traj, ship_powerups, fire_cooldown) in param_set.p0().iter_mut() {
+    // Pass 1: build a ShipState and flat_state for every enemy ship.
+    // Uses p0 read-only (.iter() on a &mut Query gives &Component access).
+    let mut ship_data: Vec<(Entity, ShipState, Vec<f32>)> = Vec::new();
+    for (entity, tf, vel_comp, _traj, ship_powerups, fire_cooldown) in param_set.p0().iter() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
         let ship_dir = tf.rotation * Vec3::Y;
@@ -795,14 +812,28 @@ pub fn record_trajectories(
             objects: closest_objects,
         };
         let flat_state = state_to_flat_vector(&state);
-        let reward = 0i32;
+        ship_data.push((entity, state, flat_state));
+    }
+    // p0 borrow is dropped here; it can be re-acquired mutably below.
 
-        let input = Tensor::<AiBackend, 3>::from_data(
-            TensorData::new(flat_state, vec![1, NET_NUM_OBJECTS, NET_INPUT_DIM]),
-            &rl.device,
-        );
-        let logits_tensor = inference_net.forward(input);
-        let logits: Vec<f32> = logits_tensor.into_data().into_vec().expect("logit extraction failed");
+    if ship_data.is_empty() { return; }
+
+    // Single batched forward pass: [N, NET_NUM_OBJECTS, NET_INPUT_DIM] → [N, POLICY_OUTPUT_DIM].
+    let n = ship_data.len();
+    let batch_flat: Vec<f32> = ship_data.iter()
+        .flat_map(|(_, _, fs)| fs.iter().cloned())
+        .collect();
+    let input = Tensor::<AiBackend, 3>::from_data(
+        TensorData::new(batch_flat, [n, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+        &rl.device,
+    );
+    let all_logits: Vec<f32> = inference_net.forward(input)
+        .into_data().into_vec().expect("logit extraction failed");
+
+    // Pass 2: sample actions and push to each ship's trajectory (mutable p0).
+    let mut p0 = param_set.p0();
+    for (i, (entity, state, _)) in ship_data.into_iter().enumerate() {
+        let logits = &all_logits[i * POLICY_OUTPUT_DIM..(i + 1) * POLICY_OUTPUT_DIM];
 
         let turn_idx   = softmax_sample(&logits[0..3], &mut rng);
         let thrust_idx = softmax_sample(&logits[3..5], &mut rng);
@@ -821,9 +852,11 @@ pub fn record_trajectories(
             laser:  if laser_idx  == 0 { LaserAction::Fire } else { LaserAction::None },
         };
 
-        traj.states.push(state);
-        traj.actions.push(action);
-        traj.rewards.push(reward);
-        traj.old_log_probs.push(old_log_prob);
+        if let Ok((_, _, _, mut traj, _, _)) = p0.get_mut(entity) {
+            traj.states.push(state);
+            traj.actions.push(action);
+            traj.rewards.push(0);
+            traj.old_log_probs.push(old_log_prob);
+        }
     }
 }
