@@ -3,6 +3,7 @@ use rand::Rng;
 use std::collections::HashSet;
 use crate::constants::*;
 use crate::components::*;
+use crate::rl::Trajectory;
 use crate::utils::wrap_position;
 
 // --- Spawn helpers ---
@@ -32,11 +33,12 @@ pub fn spawn_powerup(
     kind: PowerupType,
 ) {
     commands.spawn((
-        Powerup { kind },
+        Powerup { kind, lifetime: POWER_UP_LIFETIME },
         Velocity(vel),
         Mesh2d(meshes.add(Rectangle::new(14.0, 14.0))),
         MeshMaterial2d(materials.add(ColorMaterial::from(Color::linear_rgb(0.1, 0.5, 1.0)))),
         Transform::from_translation(pos.extend(0.5)),
+        Visibility::Visible,
     ));
 }
 
@@ -60,6 +62,28 @@ pub fn pickup_rotate(time: Res<Time>, mut query: Query<&mut Transform, With<Powe
     let dt = time.delta_secs();
     for mut transform in &mut query {
         transform.rotate_z(2.5 * dt);
+    }
+}
+
+/// Counts down each floating powerup's lifetime; blinks it during the final 1.5 s and
+/// despawns it when the timer expires.
+pub fn powerup_lifetime_tick(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut query: Query<(Entity, &mut Powerup, &mut Visibility)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut powerup, mut vis) in &mut query {
+        powerup.lifetime -= dt;
+        if powerup.lifetime <= 0.0 {
+            commands.entity(entity).despawn();
+        } else if powerup.lifetime < POWER_UP_BLINK_START {
+            // 8 Hz blink: alternate every 0.125 s based on remaining lifetime
+            let blink_on = (powerup.lifetime * 8.0) as u32 % 2 == 0;
+            *vis = if blink_on { Visibility::Visible } else { Visibility::Hidden };
+        } else {
+            *vis = Visibility::Visible;
+        }
     }
 }
 
@@ -142,14 +166,14 @@ pub fn enemy_pickup_collision(
     gold_query: Query<(Entity, &Transform), With<Gold>>,
     powerup_query: Query<(Entity, &Transform, &Powerup)>,
     mut enemy_query: Query<
-        (&Transform, &mut EnemyScore, &mut EnemyFireCooldown, &mut ActivePowerups),
+        (&Transform, &mut EnemyScore, &mut EnemyFireCooldown, &mut ActivePowerups, &mut Trajectory),
         With<EnemyShip>,
     >,
 ) {
     let mut claimed_gold: HashSet<Entity> = HashSet::new();
     let mut claimed_powerups: HashSet<Entity> = HashSet::new();
 
-    for (enemy_tf, mut enemy_score, mut fire_cooldown, mut enemy_powerups) in &mut enemy_query {
+    for (enemy_tf, mut enemy_score, mut fire_cooldown, mut enemy_powerups, mut traj) in &mut enemy_query {
         let epos = enemy_tf.translation.truncate();
 
         for (gold_entity, gold_tf) in &gold_query {
@@ -159,6 +183,10 @@ pub fn enemy_pickup_collision(
                 enemy_score.0 += GOLD_POINTS;
                 tot_enemy_score.0 += GOLD_POINTS;
                 commands.entity(gold_entity).despawn();
+                // Credit the reward to the step that moved into the pickup.
+                if let Some(r) = traj.rewards.last_mut() {
+                    *r += GOLD_POINTS as i32;
+                }
             }
         }
 
@@ -177,6 +205,10 @@ pub fn enemy_pickup_collision(
                     }
                 }
                 commands.entity(powerup_entity).despawn();
+                // Credit a fixed reward for collecting a powerup.
+                if let Some(r) = traj.rewards.last_mut() {
+                    *r += POWERUP_REWARD;
+                }
             }
         }
     }

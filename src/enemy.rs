@@ -53,10 +53,8 @@ pub fn spawn_enemies(
 
 pub fn enemy_ai_control(
     time: Res<Time>,
-    state: Res<State<GameState>>,
     mut query: Query<(Entity, &mut Transform, &mut Velocity, &Trajectory), With<EnemyAI>>,
 ) {
-    if *state.get() != GameState::Playing { return; }
     for (_enemy_entity, mut transform, mut vel, trajectory) in &mut query {
         let current_action: Option<&Action> = trajectory.actions.last();
         let dt = time.delta_secs();
@@ -85,10 +83,8 @@ pub fn enemy_ai_control(
 pub fn enemy_ship_fire(
     mut commands: Commands,
     time: Res<Time>,
-    state: Res<State<GameState>>,
     mut query: Query<(Entity, &Transform, &mut EnemyFireCooldown, &Trajectory), With<EnemyShip>>,
 ) {
-    if *state.get() != GameState::Playing { return; }
     for (enemy_entity, transform, mut cooldown, trajectory) in &mut query {
         cooldown.0.tick(time.delta());
         let should_fire = trajectory.actions.last().map_or(false, |a| match a.laser {

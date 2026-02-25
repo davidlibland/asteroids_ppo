@@ -1,7 +1,7 @@
 use bevy::{prelude::*};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use burn::{prelude::*, nn::{Linear, LinearConfig, LayerNorm, LayerNormConfig}, backend::{NdArray, Autodiff}};
+use burn::{backend::{Autodiff, NdArray}, nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig}, prelude::*};
 use burn::module::AutodiffModule;
 use burn::module::Initializer;
 use burn::optim::{Adam, GradientsParams, Optimizer};
@@ -15,14 +15,13 @@ use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
 use crate::constants::*;
-use crate::components::{ActivePowerups, Asteroid, EnemyShip, PlayerShip, Velocity, POWERUP_BIT_RAPID_FIRE};
+use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, PlayerShip, Velocity, POWERUP_BIT_RAPID_FIRE};
 
 // Constants:
 
 const USE_VALUE_NET: bool = true;
 const USE_PPO_CLIP: bool = true;
 const PPO_EPSILON: f32 = 0.2;
-const MODEL_DIR: &str = "asteroids_rl_model";
 
 // --- Trajectory Types ---
 
@@ -40,6 +39,8 @@ pub enum SpaceObjectKind {
 pub struct ShipState {
     pub vel: f32,
     pub powerup: u8, // bitfield: 1 = rapid fire active, 2 = reserved for future
+    /// Remaining seconds until the ship can fire again (0 = ready).
+    pub laser_cooldown_remaining: f32,
     pub objects: Vec<SpaceObject>,
 }
 
@@ -76,8 +77,13 @@ pub struct Trajectory {
     pub states: Vec<ShipState>,
     pub actions: Vec<Action>,
     /// Per-step rewards.  Initialised to 0; retroactively incremented when a
-    /// laser fired at that step later destroys something.
+    /// laser fired at that step later destroys something, or when a pickup is
+    /// collected on that step.
     pub rewards: Vec<i32>,
+    /// Log probability of each action under the inference policy that generated
+    /// it.  Stored at action-selection time so PPO ratios are always correct,
+    /// even when the training network has advanced further.
+    pub old_log_probs: Vec<f32>,
 }
 
 #[allow(dead_code)]
@@ -96,6 +102,7 @@ impl Trajectory {
             states: Vec::new(),
             actions: Vec::new(),
             rewards: Vec::new(),
+            old_log_probs: Vec::new(),
         }
     }
 }
@@ -109,47 +116,75 @@ pub type TrainBackend = Autodiff<AiBackend>;
 /// Concrete optimizer type for the policy network.
 pub type RLOptim = OptimizerAdaptor<Adam, RLNet<TrainBackend>, TrainBackend>;
 
+
+#[derive(Module, Debug)]
+pub struct ResNetBlock<B: Backend> {
+    norm: LayerNorm<B>,
+    fc1: Linear<B>,
+    dropout: Dropout,
+    fc2: Linear<B>,
+}
+
+impl<B: Backend> ResNetBlock<B> {
+    pub fn new(device: &B::Device, dim: usize) -> Self {
+        Self {
+            fc1: LinearConfig::new(dim, dim).init(device),
+            norm: LayerNormConfig::new(dim).init(device),
+            dropout: DropoutConfig::new(0.1).init(),
+            fc2: LinearConfig::new(dim, dim).with_initializer(Initializer::Zeros).init(device),
+        }
+    }
+}
+
+impl<B: Backend> ResNetBlock<B> {
+    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+        let h = self.norm.forward(x.clone());
+        let h = self.fc1.forward(h);
+        let h = silu(h);
+        let h = self.dropout.forward(h);
+        let h = self.fc2.forward(h);
+        x + h
+    }
+}
+
 /// Two-layer policy network shared by all AI ships.
 /// Input: nearest object features; output: 7 logits (3 turn + 2 thrust + 2 laser).
 #[derive(Module, Debug)]
 pub struct RLNet<B: Backend> {
-    efc1: Linear<B>,
-    norm1: LayerNorm<B>,
-    efc2: Linear<B>,
-    norm2: LayerNorm<B>,
-    dfc1: Linear<B>,
-    norm3: LayerNorm<B>,
-    dfc2: Linear<B>,
+    embedding: Linear<B>,
+    eblock1: ResNetBlock<B>,
+    eblock2: ResNetBlock<B>,
+    dblock1: ResNetBlock<B>,
+    dblock2: ResNetBlock<B>,
+    norm: LayerNorm<B>,
+    output: Linear<B>,
 }
 
 impl<B: Backend> RLNet<B> {
     pub fn new(device: &B::Device, output_dim: usize) -> Self {
         Self {
-            efc1: LinearConfig::new(NET_INPUT_DIM, NET_HIDDEN_DIM).init(device),
-            norm1: LayerNormConfig::new( NET_HIDDEN_DIM).init(device),
-            efc2: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
-            norm2: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
-            dfc1: LinearConfig::new(NET_HIDDEN_DIM, NET_HIDDEN_DIM).init(device),
-            norm3: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
-            dfc2: LinearConfig::new(NET_HIDDEN_DIM, output_dim)
-                .with_initializer(Initializer::Zeros)
-                .init(device),
+            embedding: LinearConfig::new(NET_INPUT_DIM, NET_HIDDEN_DIM).init(device),
+            eblock1: ResNetBlock::new(device, NET_HIDDEN_DIM),
+            eblock2: ResNetBlock::new(device, NET_HIDDEN_DIM),
+            dblock1: ResNetBlock::new(device, NET_HIDDEN_DIM),
+            dblock2: ResNetBlock::new(device, NET_HIDDEN_DIM),
+            norm: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
+            output: LinearConfig::new(NET_HIDDEN_DIM, output_dim).with_initializer(Initializer::Zeros).init(device),
         }
     }
 
     pub fn forward(&self, xs: Tensor<B, 3>) -> Tensor<B, 2> {
-        let xs: Tensor<B, 3> = self.efc1.forward(xs);
-        let xs = self.norm1.forward(xs);
-        let xs = silu(xs);
-        let xs = self.efc2.forward(xs);
+        let xs: Tensor<B, 3> = self.embedding.forward(xs);
+        let xs = self.eblock1.forward(xs);
+        let xs = self.eblock2.forward(xs);
         // Max-pool over the object dimension → [B, H]
         let x: Tensor<B, 2> = xs.max_dim(1).squeeze_dim(1);
-        let x = self.norm2.forward(x);
         let x = silu(x);
-        let x = self.dfc1.forward(x);
-        let x = self.norm3.forward(x);
+        let x = self.dblock1.forward(x);
+        let x = self.dblock2.forward(x);
+        let x = self.norm.forward(x);
         let x = silu(x);
-        let x = self.dfc2.forward(x);
+        let x = self.output.forward(x);
         x
     }
 }
@@ -176,108 +211,110 @@ pub struct RLResource {
 
 // --- Helper functions ---
 
-pub fn next_run_dir(base: &str) -> String {
-    let max = fs::read_dir(base)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter_map(|name| name.strip_prefix("run_")?.parse::<u32>().ok())
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    format!("{}/run_{:03}", base, max + 1)
-}
-
-/// Save the policy and value nets (and their Adam optimizer states) to `MODEL_DIR`.
-/// Errors are printed to stderr but are not fatal — the game keeps running.
-pub fn save_rlinner(inner: &RLInner) {
+/// Save the policy and value nets, optimizer states, step counter, and trajectory
+/// data to `dir`.  All experiment state lives in one directory so that a
+/// later run can resume seamlessly.  Errors are printed to stderr but are not
+/// fatal — the game keeps running.
+pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDeque<StateActionReward>) {
     use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
     use std::path::PathBuf;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
-    fs::create_dir_all(MODEL_DIR).ok();
+    fs::create_dir_all(dir).ok();
     if let Some(net) = &inner.policy_net {
-        if let Err(e) = net.clone().save_file(format!("{MODEL_DIR}/policy"), &recorder) {
+        if let Err(e) = net.clone().save_file(format!("{dir}/policy"), &recorder) {
             eprintln!("[rl] Failed to save policy net: {e}");
         }
     }
     if let Some(net) = &inner.value_net {
-        if let Err(e) = net.clone().save_file(format!("{MODEL_DIR}/value"), &recorder) {
+        if let Err(e) = net.clone().save_file(format!("{dir}/value"), &recorder) {
             eprintln!("[rl] Failed to save value net: {e}");
         }
     }
     if let Err(e) = Recorder::<TrainBackend>::record(
         &recorder,
         inner.policy_optim.to_record(),
-        PathBuf::from(format!("{MODEL_DIR}/policy_optim")),
+        PathBuf::from(format!("{dir}/policy_optim")),
     ) {
         eprintln!("[rl] Failed to save policy optim: {e}");
     }
     if let Err(e) = Recorder::<TrainBackend>::record(
         &recorder,
         inner.value_optim.to_record(),
-        PathBuf::from(format!("{MODEL_DIR}/value_optim")),
+        PathBuf::from(format!("{dir}/value_optim")),
     ) {
         eprintln!("[rl] Failed to save value optim: {e}");
     }
+    // Step counter — read back on resume to produce continuous tensorboard curves.
+    if let Err(e) = fs::write(format!("{dir}/step.txt"), step.to_string()) {
+        eprintln!("[rl] Failed to save step counter: {e}");
+    }
+    // Trajectory replay buffer — keeps warm-start experience across restarts.
+    match serde_yaml::to_string(data_buffer) {
+        Ok(yaml) => {
+            if let Err(e) = fs::write(format!("{dir}/trajectory_data.yaml"), yaml) {
+                eprintln!("[rl] Failed to save trajectory data: {e}");
+            }
+        }
+        Err(e) => eprintln!("[rl] Failed to serialize trajectory data: {e}"),
+    }
 }
 
-/// Try to load previously saved nets and optimizer states from `MODEL_DIR` into `inner`.
-/// If a file is missing or corrupt, the freshly-initialised value already in `inner`
-/// is left in place and the failure is printed to stderr.
-pub fn try_load_rlinner(inner: &mut RLInner) {
+/// Try to load previously saved nets and optimizer states from `dir` into `inner`.
+/// Returns `true` only if **both** the policy and value nets loaded successfully —
+/// the caller uses this to decide whether to resume the step counter.
+/// Net loading is all-or-nothing: `inner` is only modified when both succeed.
+/// Optimizer loading is best-effort (training can continue from a fresh optimizer).
+pub fn try_load_rlinner(inner: &mut RLInner, dir: &str) -> bool {
     use burn::optim::AdamConfig;
     use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
     use std::path::PathBuf;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
     let device: <TrainBackend as Backend>::Device = Default::default();
 
-    match RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM)
-        .load_file(format!("{MODEL_DIR}/policy"), &recorder, &device)
-    {
-        Ok(net) => {
-            inner.policy_net = Some(net);
-            println!("[rl] Loaded policy net from {MODEL_DIR}/policy.bin");
+    // Load both nets into temporaries first — only commit if both succeed.
+    let policy_result = RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM)
+        .load_file(format!("{dir}/policy"), &recorder, &device);
+    let value_result = RLNet::<TrainBackend>::new(&device, 1)
+        .load_file(format!("{dir}/value"), &recorder, &device);
+
+    match (policy_result, value_result) {
+        (Ok(policy_net), Ok(value_net)) => {
+            inner.policy_net = Some(policy_net);
+            inner.value_net  = Some(value_net);
+            println!("[rl] Loaded policy and value nets from {dir}");
         }
-        Err(e) => eprintln!("[rl] Could not load policy net (starting fresh): {e}"),
+        (Err(e), _) => { eprintln!("[rl] Could not load policy net: {e}"); return false; }
+        (_, Err(e)) => { eprintln!("[rl] Could not load value net: {e}");  return false; }
     }
 
-    match RLNet::<TrainBackend>::new(&device, 1)
-        .load_file(format!("{MODEL_DIR}/value"), &recorder, &device)
-    {
-        Ok(net) => {
-            inner.value_net = Some(net);
-            println!("[rl] Loaded value net from {MODEL_DIR}/value.bin");
-        }
-        Err(e) => eprintln!("[rl] Could not load value net (starting fresh): {e}"),
-    }
-
+    // Optimizer state is best-effort — a missing file just means a fresh optimizer.
     match Recorder::<TrainBackend>::load(
         &recorder,
-        PathBuf::from(format!("{MODEL_DIR}/policy_optim")),
+        PathBuf::from(format!("{dir}/policy_optim")),
         &device,
     ) {
         Ok(record) => {
             let old = std::mem::replace(&mut inner.policy_optim, AdamConfig::new().init());
             inner.policy_optim = old.load_record(record);
-            println!("[rl] Loaded policy optim from {MODEL_DIR}/policy_optim.bin");
+            println!("[rl] Loaded policy optim from {dir}");
         }
-        Err(e) => eprintln!("[rl] Could not load policy optim (starting fresh): {e}"),
+        Err(e) => eprintln!("[rl] Could not load policy optim (fresh optimizer): {e}"),
     }
 
     match Recorder::<TrainBackend>::load(
         &recorder,
-        PathBuf::from(format!("{MODEL_DIR}/value_optim")),
+        PathBuf::from(format!("{dir}/value_optim")),
         &device,
     ) {
         Ok(record) => {
             let old = std::mem::replace(&mut inner.value_optim, AdamConfig::new().init());
             inner.value_optim = old.load_record(record);
-            println!("[rl] Loaded value optim from {MODEL_DIR}/value_optim.bin");
+            println!("[rl] Loaded value optim from {dir}");
         }
-        Err(e) => eprintln!("[rl] Could not load value optim (starting fresh): {e}"),
+        Err(e) => eprintln!("[rl] Could not load value optim (fresh optimizer): {e}"),
     }
+
+    true
 }
 
 /// Sample an index from a slice of raw logits using the softmax distribution.
@@ -302,6 +339,7 @@ pub fn validate_trajectory(traj: &Trajectory, rl: &RLResource) {
     let ns = traj.states.len();
     let na = traj.actions.len();
     let nr = traj.rewards.len();
+    let nlp = traj.old_log_probs.len();
     assert_eq!(
         ns, na,
         "Trajectory invariant violated on death: states.len()={ns} != actions.len()={na}"
@@ -310,16 +348,10 @@ pub fn validate_trajectory(traj: &Trajectory, rl: &RLResource) {
         ns, nr,
         "Trajectory invariant violated on death: states.len()={ns} != rewards.len()={nr}"
     );
-    for (i, (action, reward)) in traj.actions.iter().zip(&traj.rewards).enumerate() {
-        if *reward != 0 {
-            match action.laser {
-                LaserAction::Fire => {},
-                _ => panic!(
-                    "Trajectory invariant violated on death: reward at step {i} without laser fire"
-                ),
-            }
-        }
-    }
+    assert_eq!(
+        ns, nlp,
+        "Trajectory invariant violated on death: states.len()={ns} != old_log_probs.len()={nlp}"
+    );
 
     // Non-blocking: if the training thread is busy and the channel is full,
     // this trajectory is dropped rather than stalling the game thread.
@@ -346,11 +378,12 @@ where
 /// | 0–1   | relative position (x, y) of the object in ship-local frame |
 /// | 2–3   | velocity (x, y) of the object in ship-local frame |
 /// | 4     | own speed (scalar)               |
-/// | 5     | rapid-fire active? (0.0 or 1.0)  |
-/// | 6     | reserved powerup bit (0.0 or 1.0) |
-/// | 7–10  | one-hot object kind (Ship, Asteroid, Gold, PowerUp) |
+/// | 5     | laser cooldown remaining (seconds, normalised to [0,1]) |
+/// | 6     | rapid-fire active? (0.0 or 1.0)  |
+/// | 7     | reserved powerup bit (0.0 or 1.0) |
+/// | 8–11  | one-hot object kind (Ship, Asteroid, Gold, PowerUp) |
 ///
-/// Total per-row width = `NET_INPUT_DIM` (currently 11).
+/// Total per-row width = `NET_INPUT_DIM` (currently 12).
 ///
 /// **Adding a new powerup** — append its bit as a new float to each row, then bump
 /// `NET_INPUT_DIM` in `constants.rs` by 1.  ⚠ This invalidates saved model weights.
@@ -367,13 +400,14 @@ pub fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
         SpaceObjectKind::Gold => [0.0, 0.0, 1.0, 0.0],
         SpaceObjectKind::PowerUp => [0.0, 0.0, 0.0, 1.0],
     };
-    // Layout (must match NET_INPUT_DIM = 11):
-    //   pos(2) + vel(2) + own_speed(1) + powerup_bits(2) + one_hot_kind(4)
+    // Layout (must match NET_INPUT_DIM = 12):
+    //   pos(2) + vel(2) + own_speed(1) + laser_cooldown(1) + powerup_bits(2) + one_hot_kind(4)
+    let laser_cd = (state.laser_cooldown_remaining / ENEMY_FIRE_COOLDOWN_MAX).clamp(0.0, 1.0);
     let powerup_rapid  = ((state.powerup & POWERUP_BIT_RAPID_FIRE) != 0) as u8 as f32;
     let powerup_reserv = ((state.powerup >> 1) & 1) as f32;
     let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects.iter().map(|o|
         [o.pos.x, o.pos.y, o.vel.x, o.vel.y, state.vel,
-         powerup_rapid, powerup_reserv,
+         laser_cd, powerup_rapid, powerup_reserv,
          one_hot_kind(o.kind)[0], one_hot_kind(o.kind)[1], one_hot_kind(o.kind)[2], one_hot_kind(o.kind)[3]]
     ).collect();
     let mut padded = closest_states;
@@ -427,41 +461,11 @@ fn process_trajectory_on_thread(
         value_targets[i] = gae + values[i];
     }
 
-    // Compute the current policy's action probabilities for this trajectory, to use as the "old policy" in PPO.
-    let old_log_probs: Vec<f32> = if USE_PPO_CLIP {
-        let net = inner.policy_net.as_ref().unwrap().valid();
-        let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
-        let input = Tensor::<AiBackend, 3>::from_data(
-            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
-            device,
-        );
-        let ti = Tensor::<AiBackend, 2, Int>::from_data(
-            TensorData::new(traj.actions.iter().map(|a| match a.turn {
-                TurnAction::Left => 0,
-                TurnAction::Right => 1,
-                TurnAction::None => 2,
-            }).collect(), [t, 1]), device);
-        let ui = Tensor::<AiBackend, 2, Int>::from_data(
-            TensorData::new(traj.actions.iter().map(|a| match a.thrust {
-                ThrustAction::On => 0,
-                ThrustAction::Off => 1,
-            }).collect(), [t, 1]), device);
-        let li = Tensor::<AiBackend, 2, Int>::from_data(
-            TensorData::new(traj.actions.iter().map(|a| match a.laser {
-                LaserAction::Fire => 0,
-                LaserAction::None => 1,
-            }).collect(), [t, 1]), device);
-        let logits = net.forward(input);
-        let turn_lps   = log_softmax(logits.clone().narrow(1, 0, 3), 1);
-        let thrust_lps = log_softmax(logits.clone().narrow(1, 3, 2), 1);
-        let laser_lps  = log_softmax(logits.narrow(1, 5, 2), 1);
-        let log_probs = turn_lps.clone().gather(1, ti)
-                + thrust_lps.clone().gather(1, ui)
-                + laser_lps.clone().gather(1, li);
-        log_probs.into_data().into_vec().unwrap()
-    } else {
-        vec![0.0f32; t]
-    };
+    // Use the log probabilities recorded at action-selection time.  These are
+    // anchored to the exact inference policy that generated each action, so PPO
+    // ratios are always correct regardless of how many gradient steps have run
+    // since the trajectory was collected.
+    let old_log_probs: Vec<f32> = traj.old_log_probs.clone();
 
     let sar_list: Vec<StateActionReward> = flat_states.into_iter()
         .zip(traj.actions.iter())
@@ -483,11 +487,37 @@ fn process_trajectory_on_thread(
         data_buffer.drain(..drain_len);
     }
 
-    let yaml_string = serde_yaml::to_string(data_buffer).unwrap();
-    std::fs::write("trajectory_data.yaml", yaml_string).unwrap();
-
     let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + DEALTH_PENALTY as f32;
     writer.add_scalar("reward", total_return, step);
+}
+
+/// Accumulator for per-batch training diagnostics.  Totals are summed each step
+/// and flushed (averaged) to TensorBoard at the existing 100-step log interval,
+/// then reset.  This avoids any I/O on hot-path steps.
+struct StepStats {
+    ratio_sum:        f64,
+    frac_clipped_sum: f64,
+    frac_no_grad_sum: f64,
+    adv_mean_sum:     f64,
+    adv_std_sum:      f64,
+    n_batches:        usize,
+}
+
+impl StepStats {
+    fn new() -> Self {
+        Self { ratio_sum: 0.0, frac_clipped_sum: 0.0, frac_no_grad_sum: 0.0,
+               adv_mean_sum: 0.0, adv_std_sum: 0.0, n_batches: 0 }
+    }
+    fn flush(&mut self, writer: &mut SummaryWriter, step: usize) {
+        if self.n_batches == 0 { return; }
+        let n = self.n_batches as f64;
+        writer.add_scalar("train/mean_ratio",     (self.ratio_sum        / n) as f32, step);
+        writer.add_scalar("train/frac_clipped",   (self.frac_clipped_sum / n) as f32, step);
+        writer.add_scalar("train/frac_no_grad",   (self.frac_no_grad_sum / n) as f32, step);
+        writer.add_scalar("train/advantage_mean", (self.adv_mean_sum     / n) as f32, step);
+        writer.add_scalar("train/advantage_std",  (self.adv_std_sum      / n) as f32, step);
+        *self = Self::new();
+    }
 }
 
 /// Run `n_steps` gradient updates.  Runs on the training thread with direct
@@ -499,19 +529,26 @@ fn train_steps_on_thread(
     writer: &mut SummaryWriter,
     step: &mut usize,
     n_steps: usize,
+    stats: &mut StepStats,
 ) {
     if data_buffer.len() < BATCH_SIZE { return; }
     let n_data = data_buffer.len();
     let mut rng = rand::thread_rng();
 
     for _ in 0..n_steps {
-        let (states_tensor, advantage_tensor, value_target_tensor, old_log_probs, ti, ui, li) = {
+        let (states_tensor, advantage_tensor, value_target_tensor, old_log_probs, ti, ui, li, raw_advantages) = {
             let batch: Vec<&StateActionReward> = (0..BATCH_SIZE)
                 .map(|_| &data_buffer[rng.gen_range(0..n_data)])
                 .collect();
 
             let state_data: Vec<f32>        = batch.iter().flat_map(|s| s.flat_state.iter().cloned()).collect();
-            let advantage_data: Vec<f32>    = batch.iter().map(|s| s.advantage).collect();
+            let raw_advantages: Vec<f32>    = batch.iter().map(|s| s.advantage).collect();
+            // Normalize advantages per mini-batch for stable PPO updates.
+            let adv_mean = raw_advantages.iter().sum::<f32>() / raw_advantages.len() as f32;
+            let adv_var  = raw_advantages.iter().map(|&x| (x - adv_mean).powi(2)).sum::<f32>()
+                           / raw_advantages.len() as f32;
+            let adv_std  = adv_var.sqrt() + 1e-8;
+            let advantage_data: Vec<f32>    = raw_advantages.iter().map(|&x| (x - adv_mean) / adv_std).collect();
             let value_target_data: Vec<f32> = batch.iter().map(|s| s.value_target).collect();
             let old_log_prob_data: Vec<f32> = batch.iter().map(|s| s.old_log_prob).collect();
             let turn_idxs: Vec<i64>   = batch.iter().map(|s| match s.action.turn   { TurnAction::Left  => 0, TurnAction::Right => 1, TurnAction::None => 2 }).collect();
@@ -525,7 +562,7 @@ fn train_steps_on_thread(
             let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), device);
             let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), device);
             let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), device);
-            (states, advantages, value_targets, old_log_probs, ti, ui, li)
+            (states, advantages, value_targets, old_log_probs, ti, ui, li, raw_advantages)
         };
 
         // Value net: train against pre-computed GAE targets.
@@ -565,8 +602,36 @@ fn train_steps_on_thread(
                 - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();
             let pure_loss = if USE_PPO_CLIP {
                 let ratio = (log_prob - old_log_probs).exp();
-                let clipped_ratio = ratio.clamp(1.0-PPO_EPSILON, 1.0+PPO_EPSILON);
-                let clipped_product = clipped_ratio * advantage_tensor;
+
+                // --- Diagnostic stats (every step, I/O only at log interval) ---
+                // Clone before ratio is consumed; NdArray is CPU so this is cheap.
+                let ratio_vals: Vec<f32> = ratio.clone().into_data().into_vec().unwrap();
+                let n = ratio_vals.len() as f64;
+                let mean_ratio = ratio_vals.iter().map(|&r| r as f64).sum::<f64>() / n;
+                let frac_clipped = ratio_vals.iter()
+                    .filter(|&&r| r < 1.0 - PPO_EPSILON || r > 1.0 + PPO_EPSILON)
+                    .count() as f64 / n;
+                // Clip is only binding when the advantage and the excess ratio have the
+                // same sign (the min in PPO selects the clipped branch).
+                let frac_no_grad = ratio_vals.iter().zip(raw_advantages.iter())
+                    .filter(|&(&r, &a)| (r > 1.0 + PPO_EPSILON && a > 0.0)
+                                     || (r < 1.0 - PPO_EPSILON && a < 0.0))
+                    .count() as f64 / n;
+                let adv_mean = raw_advantages.iter().map(|&x| x as f64).sum::<f64>()
+                               / raw_advantages.len() as f64;
+                let adv_var  = raw_advantages.iter()
+                               .map(|&x| (x as f64 - adv_mean).powi(2))
+                               .sum::<f64>() / raw_advantages.len() as f64;
+                stats.ratio_sum        += mean_ratio;
+                stats.frac_clipped_sum += frac_clipped;
+                stats.frac_no_grad_sum += frac_no_grad;
+                stats.adv_mean_sum     += adv_mean;
+                stats.adv_std_sum      += adv_var.sqrt();
+                stats.n_batches        += 1;
+                // --- end diagnostics ---
+
+                let clipped_ratio = ratio.clone().clamp(1.0-PPO_EPSILON, 1.0+PPO_EPSILON);
+                let clipped_product = (ratio*advantage_tensor.clone()).min_pair( clipped_ratio.clone() * advantage_tensor.clone());
                 clipped_product.mean().neg()
             } else {
                 let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
@@ -579,6 +644,7 @@ fn train_steps_on_thread(
                 let entropy_val = entropy.into_scalar().to_f64();
                 writer.add_scalar("train/loss", loss_val as f32, *step);
                 writer.add_scalar("train/entropy", entropy_val as f32, *step);
+                stats.flush(writer, *step);
             }
 
             let raw = loss.backward();
@@ -600,13 +666,15 @@ pub fn spawn_training_thread(
     data_buffer: VecDeque<StateActionReward>,
     traj_rx: Receiver<Trajectory>,
     inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
-    log_dir: String,
+    run_dir: String,
+    initial_step: usize,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut inner = inner;
         let mut data_buffer = data_buffer;
-        let mut writer = SummaryWriter::new(&log_dir);
-        let mut step = 0usize;
+        let mut writer = SummaryWriter::new(&run_dir);
+        let mut step = initial_step;
+        let mut stats = StepStats::new();
         let device: <AiBackend as Backend>::Device = Default::default();
 
         loop {
@@ -618,9 +686,9 @@ pub fn spawn_training_thread(
                     );
                     train_steps_on_thread(
                         &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
-                        DEATH_SGD_STEPS,
+                        DEATH_SGD_STEPS, &mut stats,
                     );
-                    save_rlinner(&inner);
+                    save_rlinner(&inner, &run_dir, step, &data_buffer);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -629,7 +697,7 @@ pub fn spawn_training_thread(
             // Steady-state: keep training as long as buffer is warm.
             train_steps_on_thread(
                 &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
-                FRAME_SGD_STEPS,
+                FRAME_SGD_STEPS, &mut stats,
             );
 
             // Push fresh inference weights after each loop iteration.
@@ -641,10 +709,18 @@ pub fn spawn_training_thread(
 
 // --- Bevy Systems ---
 
+/// Numerically stable log-softmax computed in plain Rust (no tensor ops).
+/// Used to record action log-probabilities at selection time for PPO.
+fn log_softmax_cpu(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum_exp = logits.iter().map(|&x| (x - max).exp()).sum::<f32>().ln();
+    logits.iter().map(|&x| (x - max) - log_sum_exp).collect()
+}
+
 pub fn record_trajectories(
     rl: Res<RLResource>,
     mut param_set: ParamSet<(
-        Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups), With<EnemyShip>>,
+        Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups, &EnemyFireCooldown), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
     )>,
     player_query: Query<(&Transform, &Velocity), With<PlayerShip>>,
@@ -670,7 +746,7 @@ pub fn record_trajectories(
         .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
         .collect();
 
-    for (entity, tf, vel_comp, mut traj, ship_powerups) in param_set.p0().iter_mut() {
+    for (entity, tf, vel_comp, mut traj, ship_powerups, fire_cooldown) in param_set.p0().iter_mut() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
         let ship_dir = tf.rotation * Vec3::Y;
@@ -712,7 +788,12 @@ pub fn record_trajectories(
             ordered_float::OrderedFloat(dx * dx + dy * dy)
         }).into_iter().cloned().collect();
 
-        let state = ShipState { vel: ship_vel.length(), powerup: ship_powerups.flags, objects: closest_objects };
+        let state = ShipState {
+            vel: ship_vel.length(),
+            powerup: ship_powerups.flags,
+            laser_cooldown_remaining: fire_cooldown.0.remaining_secs(),
+            objects: closest_objects,
+        };
         let flat_state = state_to_flat_vector(&state);
         let reward = 0i32;
 
@@ -727,6 +808,13 @@ pub fn record_trajectories(
         let thrust_idx = softmax_sample(&logits[3..5], &mut rng);
         let laser_idx  = softmax_sample(&logits[5..7], &mut rng);
 
+        // Compute and store log prob at selection time so PPO ratios are always
+        // anchored to the policy that actually generated this action.
+        let turn_lps   = log_softmax_cpu(&logits[0..3]);
+        let thrust_lps = log_softmax_cpu(&logits[3..5]);
+        let laser_lps  = log_softmax_cpu(&logits[5..7]);
+        let old_log_prob = turn_lps[turn_idx] + thrust_lps[thrust_idx] + laser_lps[laser_idx];
+
         let action = Action {
             turn:   match turn_idx   { 0 => TurnAction::Left, 1 => TurnAction::Right, _ => TurnAction::None },
             thrust: if thrust_idx == 0 { ThrustAction::On } else { ThrustAction::Off },
@@ -736,5 +824,6 @@ pub fn record_trajectories(
         traj.states.push(state);
         traj.actions.push(action);
         traj.rewards.push(reward);
+        traj.old_log_probs.push(old_log_prob);
     }
 }

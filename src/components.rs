@@ -119,6 +119,7 @@ pub enum PowerupType {
 #[derive(Component)]
 pub struct Powerup {
     pub kind: PowerupType,
+    pub lifetime: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +185,7 @@ pub struct Powerup {
 /// Bit N is set in `flags` when the powerup represented by `POWERUP_BIT_* = 1 << N`
 /// is currently active; `timers[N]` holds the remaining seconds.
 pub const POWERUP_BIT_RAPID_FIRE: u8 = 1 << 0;
+#[warn(dead_code)]
 pub const POWERUP_BIT_RESERVED: u8   = 1 << 1; // placeholder for the next powerup
 
 /// Tracks which powerups are active on a ship entity and how much time each has left.

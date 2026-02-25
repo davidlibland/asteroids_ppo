@@ -1,6 +1,2 @@
 /target
-/asteroids_rl_logs/**/*
-trajectory.*
-trajectory_data.*
-trajectory*
-asteroids_rl_model/**/*
+/experiments

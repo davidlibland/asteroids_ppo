@@ -3,6 +3,7 @@ mod collision;
 mod components;
 mod constants;
 mod enemy;
+mod experiment;
 mod game;
 mod laser;
 mod pickup;
@@ -15,13 +16,10 @@ use bevy::prelude::*;
 use burn::tensor::backend::Backend;
 use burn::module::AutodiffModule;
 use burn::optim::AdamConfig;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::fs;
 
 use constants::*;
 use components::*;
-use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, StateActionReward, TrainBackend};
+use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, TrainBackend};
 
 fn main() {
     let device: <AiBackend as Backend>::Device = Default::default();
@@ -30,40 +28,37 @@ fn main() {
     let policy_optimizer: RLOptim = AdamConfig::new().init();
     let value_optimizer:  RLOptim = AdamConfig::new().init();
 
-    fs::create_dir_all(RUN_DIR).ok();
-    let log_dir = rl::next_run_dir(RUN_DIR);
-
-    // Pre-load any saved trajectory data so training resumes with prior experience.
-    let mut data_buffer: VecDeque<StateActionReward> = VecDeque::with_capacity(MAX_TRAJECTORY_LENGTH);
-    if let Ok(raw) = fs::read_to_string("trajectory_data.yaml") {
-        if let Ok(traj_list) = serde_yaml::from_str::<Vec<StateActionReward>>(&raw) {
-            data_buffer.extend(traj_list);
-            if data_buffer.len() > MAX_TRAJECTORY_LENGTH {
-                let drain_len = data_buffer.len() - MAX_TRAJECTORY_LENGTH;
-                data_buffer.drain(..drain_len);
-            }
-        }
-    }
-
-    // Build RLInner with fresh nets, then try to overwrite them with saved weights.
     let mut inner = RLInner {
         policy_net: Some(policy_net),
         value_net:  Some(value_net),
         policy_optim: policy_optimizer,
         value_optim:  value_optimizer,
     };
-    rl::try_load_rlinner(&mut inner);
 
-    // Shared inference weights: seed from whatever policy is now in inner
-    // (freshly initialised or just loaded from disk).
+    // Parse --fresh flag: forces a brand-new run ignoring any prior saved state.
+    let fresh = std::env::args().any(|a| a == "--fresh");
+
+    // Locate (or create) the run directory and optionally resume saved state.
+    let setup = experiment::setup_run(fresh, &mut inner);
+
+    // Shared inference weights: seeded from whatever policy is now in inner
+    // (freshly initialised or loaded from disk).
     let initial_inference = inner.policy_net.as_ref().unwrap().valid();
-    let inference_policy: Arc<Mutex<RLNet<AiBackend>>> = Arc::new(Mutex::new(initial_inference));
+    let inference_policy: std::sync::Arc<std::sync::Mutex<RLNet<AiBackend>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(initial_inference));
 
     // Bounded channel: game thread sends trajectories, training thread processes them.
     // Capacity of 64 means at most 64 unprocessed deaths queued before we start dropping.
     let (traj_tx, traj_rx) = std::sync::mpsc::sync_channel::<rl::Trajectory>(64);
 
-    rl::spawn_training_thread(inner, data_buffer, traj_rx, Arc::clone(&inference_policy), log_dir);
+    rl::spawn_training_thread(
+        inner,
+        setup.data_buffer,
+        traj_rx,
+        std::sync::Arc::clone(&inference_policy),
+        setup.run_dir,
+        setup.initial_step,
+    );
 
     let rl_resource = RLResource {
         inference_policy,
@@ -110,6 +105,7 @@ fn main() {
                 enemy::spawn_enemies,
                 pickup::pickup_move,
                 pickup::pickup_rotate,
+                pickup::powerup_lifetime_tick,
                 pickup::ship_powerup_tick,
             )
                 .run_if(in_state(GameState::Playing).or(in_state(GameState::Dead))),
