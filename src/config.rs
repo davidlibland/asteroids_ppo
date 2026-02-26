@@ -1,0 +1,152 @@
+use std::path::PathBuf;
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use bevy::prelude::Resource;
+
+/// All tuneable hyperparameters for the RL training run.
+///
+/// Layer order (lowest → highest priority):
+///   1. `HyperParams::default()` — the baked-in defaults
+///   2. YAML config file (`--config path` or `./config.yaml` if it exists)
+///   3. Individual CLI flags (e.g. `--learning-rate 1e-3`)
+#[derive(Debug, Clone, Serialize, Deserialize, Resource)]
+pub struct HyperParams {
+    // --- Network architecture ---
+    /// Width of all hidden layers in the policy and value networks.
+    pub net_hidden_dim: usize,
+    /// Number of nearest objects fed to the network per step.
+    pub net_num_objects: usize,
+
+    // --- Returns / GAE ---
+    pub gae_lambda: f32,
+    pub discount_factor: f32,
+
+    // --- Losses ---
+    pub entropy_coeff: f32,
+    pub ppo_epsilon: f32,
+
+    // --- Rewards ---
+    pub death_penalty: i32,
+
+    // --- Replay buffer ---
+    pub max_trajectory_length: usize,
+
+    // --- SGD schedule ---
+    pub frame_sgd_steps: usize,
+    pub death_sgd_steps: usize,
+    pub learning_rate: f64,
+    pub batch_size: usize,
+
+    // --- Algorithm flags ---
+    pub use_value_net: bool,
+    pub use_ppo_clip: bool,
+}
+
+impl Default for HyperParams {
+    fn default() -> Self {
+        Self {
+            net_hidden_dim: 128,
+            net_num_objects: 4,
+            gae_lambda: 0.95,
+            discount_factor: 0.99,
+            entropy_coeff: 0.01,
+            ppo_epsilon: 0.2,
+            death_penalty: -200,
+            max_trajectory_length: 50_000,
+            frame_sgd_steps: 32,
+            death_sgd_steps: 64,
+            learning_rate: 3e-4,
+            batch_size: 1024,
+            use_value_net: true,
+            use_ppo_clip: true,
+        }
+    }
+}
+
+/// Command-line interface.  All hyperparameter fields are `Option<T>` so that
+/// only explicitly-provided flags override the config file / defaults.
+#[derive(Parser, Debug)]
+#[command(about = "Asteroids RL trainer")]
+pub struct Cli {
+    /// Run in headless mode (no window, no vsync).
+    #[arg(long)]
+    pub headless: bool,
+
+    /// Start a brand-new experiment instead of resuming the latest run.
+    #[arg(long)]
+    pub fresh: bool,
+
+    /// Number of AI ships to spawn (default: 4 windowed / 32 headless).
+    #[arg(long)]
+    pub ships: Option<u32>,
+
+    /// Path to a YAML config file.  If omitted, `./config.yaml` is used when present.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    // --- Hyperparameter overrides ---
+    #[arg(long)] pub net_hidden_dim: Option<usize>,
+    #[arg(long)] pub net_num_objects: Option<usize>,
+    #[arg(long)] pub gae_lambda: Option<f32>,
+    #[arg(long)] pub discount_factor: Option<f32>,
+    #[arg(long)] pub entropy_coeff: Option<f32>,
+    #[arg(long)] pub ppo_epsilon: Option<f32>,
+    #[arg(long)] pub death_penalty: Option<i32>,
+    #[arg(long)] pub max_trajectory_length: Option<usize>,
+    #[arg(long)] pub frame_sgd_steps: Option<usize>,
+    #[arg(long)] pub death_sgd_steps: Option<usize>,
+    #[arg(long)] pub learning_rate: Option<f64>,
+    #[arg(long)] pub batch_size: Option<usize>,
+    #[arg(long)] pub use_value_net: Option<bool>,
+    #[arg(long)] pub use_ppo_clip: Option<bool>,
+}
+
+/// Load and merge hyperparameters:
+///   defaults → YAML file (if any) → CLI overrides
+pub fn load_config(cli: &Cli) -> HyperParams {
+    // Step 1: find config file path
+    let file_path: Option<PathBuf> = cli.config.clone().or_else(|| {
+        let default = PathBuf::from("config.yaml");
+        if default.exists() { Some(default) } else { None }
+    });
+
+    // Step 2: parse file (or use defaults)
+    let mut hp = if let Some(path) = &file_path {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_yaml::from_str::<HyperParams>(&text) {
+                Ok(parsed) => {
+                    println!("[config] Loaded hyperparameters from {}", path.display());
+                    parsed
+                }
+                Err(e) => {
+                    eprintln!("[config] Failed to parse {}: {e}; using defaults.", path.display());
+                    HyperParams::default()
+                }
+            },
+            Err(e) => {
+                eprintln!("[config] Cannot read {}: {e}; using defaults.", path.display());
+                HyperParams::default()
+            }
+        }
+    } else {
+        HyperParams::default()
+    };
+
+    // Step 3: apply individual CLI overrides
+    if let Some(v) = cli.net_hidden_dim        { hp.net_hidden_dim        = v; }
+    if let Some(v) = cli.net_num_objects       { hp.net_num_objects       = v; }
+    if let Some(v) = cli.gae_lambda            { hp.gae_lambda            = v; }
+    if let Some(v) = cli.discount_factor       { hp.discount_factor       = v; }
+    if let Some(v) = cli.entropy_coeff         { hp.entropy_coeff         = v; }
+    if let Some(v) = cli.ppo_epsilon           { hp.ppo_epsilon           = v; }
+    if let Some(v) = cli.death_penalty         { hp.death_penalty         = v; }
+    if let Some(v) = cli.max_trajectory_length { hp.max_trajectory_length = v; }
+    if let Some(v) = cli.frame_sgd_steps       { hp.frame_sgd_steps       = v; }
+    if let Some(v) = cli.death_sgd_steps       { hp.death_sgd_steps       = v; }
+    if let Some(v) = cli.learning_rate         { hp.learning_rate         = v; }
+    if let Some(v) = cli.batch_size            { hp.batch_size            = v; }
+    if let Some(v) = cli.use_value_net         { hp.use_value_net         = v; }
+    if let Some(v) = cli.use_ppo_clip          { hp.use_ppo_clip          = v; }
+
+    hp
+}

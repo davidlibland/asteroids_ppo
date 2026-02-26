@@ -1,0 +1,39 @@
+# Asteroids RL — hyperparameter config
+# All values shown here are the defaults.
+# Pass --config path/to/this.yaml, or override individual fields with CLI flags
+# (e.g. --learning-rate 1e-3).
+
+# --- Network architecture ---
+# Width of all hidden layers in the policy and value networks.
+# Changing this invalidates saved model weights.
+net_hidden_dim: 128
+# Number of nearest objects fed to the network per step.
+# Changing this invalidates saved model weights.
+net_num_objects: 4
+
+# --- Returns / GAE ---
+gae_lambda: 0.95
+discount_factor: 0.99
+
+# --- Losses ---
+entropy_coeff: 0.01
+ppo_epsilon: 0.2
+
+# --- Rewards ---
+# Penalty applied at the terminal step of each trajectory on death.
+death_penalty: -200
+
+# --- Replay buffer ---
+max_trajectory_length: 50000
+
+# --- SGD schedule ---
+# Gradient steps taken after each trajectory is received (death event).
+death_sgd_steps: 64
+# Gradient steps taken every frame in steady-state (buffer-warm).
+frame_sgd_steps: 32
+learning_rate: 0.0003
+batch_size: 32
+
+# --- Algorithm flags ---
+use_value_net: true
+use_ppo_clip: true

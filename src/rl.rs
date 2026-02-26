@@ -1,7 +1,7 @@
 use bevy::{prelude::*};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use burn::{backend::{Autodiff, NdArray}, nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig}, prelude::*};
+use burn::{backend::{Autodiff, wgpu::Wgpu}, nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig}, prelude::*};
 use burn::module::AutodiffModule;
 use burn::module::Initializer;
 use burn::optim::{Adam, GradientsParams, Optimizer};
@@ -15,14 +15,9 @@ use std::time::{Duration, Instant};
 use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
+use crate::config::HyperParams;
 use crate::constants::*;
 use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, PlayerShip, SimConfig, Velocity, POWERUP_BIT_RAPID_FIRE};
-
-// Constants:
-
-const USE_VALUE_NET: bool = true;
-const USE_PPO_CLIP: bool = true;
-const PPO_EPSILON: f32 = 0.2;
 
 // --- Trajectory Types ---
 
@@ -110,8 +105,8 @@ impl Trajectory {
 
 // --- Policy & Value Network ---
 
-/// The NdArray CPU backend used for all policy inference.
-pub type AiBackend = NdArray;
+/// The WGPU/Metal backend used for all policy inference.
+pub type AiBackend = Wgpu;
 /// Autodiff wrapper around AiBackend; used during training.
 pub type TrainBackend = Autodiff<AiBackend>;
 /// Concrete optimizer type for the policy network.
@@ -162,15 +157,15 @@ pub struct RLNet<B: Backend> {
 }
 
 impl<B: Backend> RLNet<B> {
-    pub fn new(device: &B::Device, output_dim: usize) -> Self {
+    pub fn new(device: &B::Device, hidden_dim: usize, output_dim: usize) -> Self {
         Self {
-            embedding: LinearConfig::new(NET_INPUT_DIM, NET_HIDDEN_DIM).init(device),
-            eblock1: ResNetBlock::new(device, NET_HIDDEN_DIM),
-            eblock2: ResNetBlock::new(device, NET_HIDDEN_DIM),
-            dblock1: ResNetBlock::new(device, NET_HIDDEN_DIM),
-            dblock2: ResNetBlock::new(device, NET_HIDDEN_DIM),
-            norm: LayerNormConfig::new(NET_HIDDEN_DIM).init(device),
-            output: LinearConfig::new(NET_HIDDEN_DIM, output_dim).with_initializer(Initializer::Zeros).init(device),
+            embedding: LinearConfig::new(NET_INPUT_DIM, hidden_dim).init(device),
+            eblock1: ResNetBlock::new(device, hidden_dim),
+            eblock2: ResNetBlock::new(device, hidden_dim),
+            dblock1: ResNetBlock::new(device, hidden_dim),
+            dblock2: ResNetBlock::new(device, hidden_dim),
+            norm: LayerNormConfig::new(hidden_dim).init(device),
+            output: LinearConfig::new(hidden_dim, output_dim).with_initializer(Initializer::Zeros).init(device),
         }
     }
 
@@ -268,7 +263,7 @@ pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDe
 /// the caller uses this to decide whether to resume the step counter.
 /// Net loading is all-or-nothing: `inner` is only modified when both succeed.
 /// Optimizer loading is best-effort (training can continue from a fresh optimizer).
-pub fn try_load_rlinner(inner: &mut RLInner, dir: &str) -> bool {
+pub fn try_load_rlinner(inner: &mut RLInner, dir: &str, net_hidden_dim: usize) -> bool {
     use burn::optim::AdamConfig;
     use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
     use std::path::PathBuf;
@@ -276,9 +271,9 @@ pub fn try_load_rlinner(inner: &mut RLInner, dir: &str) -> bool {
     let device: <TrainBackend as Backend>::Device = Default::default();
 
     // Load both nets into temporaries first — only commit if both succeed.
-    let policy_result = RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM)
+    let policy_result = RLNet::<TrainBackend>::new(&device, net_hidden_dim, POLICY_OUTPUT_DIM)
         .load_file(format!("{dir}/policy"), &recorder, &device);
-    let value_result = RLNet::<TrainBackend>::new(&device, 1)
+    let value_result = RLNet::<TrainBackend>::new(&device, net_hidden_dim, 1)
         .load_file(format!("{dir}/value"), &recorder, &device);
 
     match (policy_result, value_result) {
@@ -374,7 +369,7 @@ where
 
 /// Flatten a [`ShipState`] into the fixed-length input vector fed to the policy network.
 ///
-/// **Layout** — each row corresponds to one nearby object; there are `NET_NUM_OBJECTS`
+/// **Layout** — each row corresponds to one nearby object; there are `num_objects`
 /// rows, zero-padded if fewer objects are visible.  Within each row:
 ///
 /// | index | meaning                          |
@@ -388,12 +383,8 @@ where
 /// | 8–11  | one-hot object kind (Ship, Asteroid, Gold, PowerUp) |
 ///
 /// Total per-row width = `NET_INPUT_DIM` (currently 12).
-///
-/// **Adding a new powerup** — append its bit as a new float to each row, then bump
-/// `NET_INPUT_DIM` in `constants.rs` by 1.  ⚠ This invalidates saved model weights.
-/// See the [`ActivePowerups`] doc block in `components.rs` for the full checklist.
-pub fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
-    let closest_objects = smallest_by_key(&state.objects, NET_NUM_OBJECTS, |o| {
+pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
+    let closest_objects = smallest_by_key(&state.objects, num_objects, |o| {
         let dx = o.pos.x;
         let dy = o.pos.y;
         ordered_float::OrderedFloat(dx * dx + dy * dy)
@@ -415,7 +406,7 @@ pub fn state_to_flat_vector(state: &ShipState) -> Vec<f32> {
          one_hot_kind(o.kind)[0], one_hot_kind(o.kind)[1], one_hot_kind(o.kind)[2], one_hot_kind(o.kind)[3]]
     ).collect();
     let mut padded = closest_states;
-    while padded.len() < NET_NUM_OBJECTS {
+    while padded.len() < num_objects {
         padded.push([0.0; NET_INPUT_DIM]);
     }
     padded.into_iter()
@@ -433,18 +424,21 @@ fn process_trajectory_on_thread(
     device: &<AiBackend as Backend>::Device,
     writer: &mut SummaryWriter,
     step: usize,
+    hp: &HyperParams,
 ) {
     let t = traj.states.len();
     if t == 0 { return; }
 
-    let flat_states: Vec<Vec<f32>> = traj.states.iter().map(state_to_flat_vector).collect();
+    let flat_states: Vec<Vec<f32>> = traj.states.iter()
+        .map(|s| state_to_flat_vector(s, hp.net_num_objects))
+        .collect();
 
     // Single batched value-net forward pass over the whole trajectory.
-    let values: Vec<f32> = if USE_VALUE_NET {
+    let values: Vec<f32> = if hp.use_value_net {
         let net = inner.value_net.as_ref().unwrap().valid();
         let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
         let input = Tensor::<AiBackend, 3>::from_data(
-            TensorData::new(batch_data, [t, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+            TensorData::new(batch_data, [t, hp.net_num_objects, NET_INPUT_DIM]),
             device,
         );
         net.forward(input).into_data().into_vec().unwrap()
@@ -457,10 +451,10 @@ fn process_trajectory_on_thread(
     let mut advantages = vec![0.0f32; t];
     let mut value_targets = vec![0.0f32; t];
     for i in (0..t).rev() {
-        let r = traj.rewards[i] as f32 + if i == t - 1 { DEALTH_PENALTY as f32 } else { 0.0 };
+        let r = traj.rewards[i] as f32 + if i == t - 1 { hp.death_penalty as f32 } else { 0.0 };
         let v_next = if i + 1 < t { values[i + 1] } else { 0.0 };
-        let delta = r + DISCOUNT_FACTOR * v_next - values[i];
-        gae = delta + DISCOUNT_FACTOR * GAE_LAMBDA * gae;
+        let delta = r + hp.discount_factor * v_next - values[i];
+        gae = delta + hp.discount_factor * hp.gae_lambda * gae;
         advantages[i] = gae;
         value_targets[i] = gae + values[i];
     }
@@ -486,12 +480,12 @@ fn process_trajectory_on_thread(
         .collect();
 
     data_buffer.extend(sar_list);
-    if data_buffer.len() > MAX_TRAJECTORY_LENGTH {
-        let drain_len = data_buffer.len() - MAX_TRAJECTORY_LENGTH;
+    if data_buffer.len() > hp.max_trajectory_length {
+        let drain_len = data_buffer.len() - hp.max_trajectory_length;
         data_buffer.drain(..drain_len);
     }
 
-    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + DEALTH_PENALTY as f32;
+    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + hp.death_penalty as f32;
     writer.add_scalar("reward", total_return, step);
 }
 
@@ -528,14 +522,15 @@ fn train_steps_on_thread(
     step: &mut usize,
     n_steps: usize,
     stats: &mut StepStats,
+    hp: &HyperParams,
 ) {
-    if data_buffer.len() < BATCH_SIZE { return; }
+    if data_buffer.len() < hp.batch_size { return; }
     let n_data = data_buffer.len();
     let mut rng = rand::thread_rng();
 
     for _ in 0..n_steps {
         let (states_tensor, advantage_tensor, value_target_tensor, old_log_probs, ti, ui, li, raw_advantages) = {
-            let batch: Vec<&StateActionReward> = (0..BATCH_SIZE)
+            let batch: Vec<&StateActionReward> = (0..hp.batch_size)
                 .map(|_| &data_buffer[rng.gen_range(0..n_data)])
                 .collect();
 
@@ -553,18 +548,18 @@ fn train_steps_on_thread(
             let thrust_idxs: Vec<i64> = batch.iter().map(|s| match s.action.thrust { ThrustAction::On  => 0, ThrustAction::Off => 1 }).collect();
             let laser_idxs: Vec<i64>  = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => 0, LaserAction::None => 1 }).collect();
 
-            let states        = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,          [BATCH_SIZE, NET_NUM_OBJECTS, NET_INPUT_DIM]), device);
-            let advantages    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,      [BATCH_SIZE, 1]), device);
-            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data,   [BATCH_SIZE, 1]), device);
-            let old_log_probs    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(old_log_prob_data,      [BATCH_SIZE, 1]), device);
-            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [BATCH_SIZE, 1]), device);
-            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [BATCH_SIZE, 1]), device);
-            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [BATCH_SIZE, 1]), device);
+            let states        = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,          [hp.batch_size, hp.net_num_objects, NET_INPUT_DIM]), device);
+            let advantages    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,      [hp.batch_size, 1]), device);
+            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data,   [hp.batch_size, 1]), device);
+            let old_log_probs    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(old_log_prob_data,      [hp.batch_size, 1]), device);
+            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [hp.batch_size, 1]), device);
+            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [hp.batch_size, 1]), device);
+            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [hp.batch_size, 1]), device);
             (states, advantages, value_targets, old_log_probs, ti, ui, li, raw_advantages)
         };
 
         // Value net: train against pre-computed GAE targets.
-        if USE_VALUE_NET {
+        if hp.use_value_net {
             let value_grads = {
                 let net = inner.value_net.as_ref().unwrap();
                 let values = net.forward(states_tensor.clone());
@@ -579,7 +574,7 @@ fn train_steps_on_thread(
                 GradientsParams::from_grads(raw, net)
             };
             let value_net = inner.value_net.take().unwrap();
-            let value_net = inner.value_optim.step(LEARNING_RATE, value_net, value_grads);
+            let value_net = inner.value_optim.step(hp.learning_rate, value_net, value_grads);
             inner.value_net = Some(value_net);
         }
 
@@ -598,7 +593,7 @@ fn train_steps_on_thread(
             let entropy = (-(turn_lps.clone().mul(turn_lps.exp())).sum_dim(1)
                 - thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
                 - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();
-            let pure_loss = if USE_PPO_CLIP {
+            let pure_loss = if hp.use_ppo_clip {
                 let ratio = (log_prob - old_log_probs).exp();
 
                 // Advantage stats: raw_advantages is already a CPU Vec, accumulate every step.
@@ -617,28 +612,26 @@ fn train_steps_on_thread(
                     let ratio_vals: Vec<f32> = ratio.clone().into_data().into_vec().unwrap();
                     let n = ratio_vals.len() as f64;
                     let mean_ratio = ratio_vals.iter().map(|&r| r as f64).sum::<f64>() / n;
-                    // Clip is only binding when the advantage and the excess ratio have the
-                    // same sign (the min in PPO selects the clipped branch).
                     let frac_clipped = ratio_vals.iter()
-                        .filter(|&&r| r < 1.0 - PPO_EPSILON || r > 1.0 + PPO_EPSILON)
+                        .filter(|&&r| r < 1.0 - hp.ppo_epsilon || r > 1.0 + hp.ppo_epsilon)
                         .count() as f64 / n;
                     let frac_no_grad = ratio_vals.iter().zip(raw_advantages.iter())
-                        .filter(|&(&r, &a)| (r > 1.0 + PPO_EPSILON && a > 0.0)
-                                         || (r < 1.0 - PPO_EPSILON && a < 0.0))
+                        .filter(|&(&r, &a)| (r > 1.0 + hp.ppo_epsilon && a > 0.0)
+                                         || (r < 1.0 - hp.ppo_epsilon && a < 0.0))
                         .count() as f64 / n;
                     writer.add_scalar("train/mean_ratio",   mean_ratio   as f32, *step);
                     writer.add_scalar("train/frac_clipped", frac_clipped as f32, *step);
                     writer.add_scalar("train/frac_no_grad", frac_no_grad as f32, *step);
                 }
 
-                let clipped_ratio = ratio.clone().clamp(1.0-PPO_EPSILON, 1.0+PPO_EPSILON);
-                let clipped_product = (ratio*advantage_tensor.clone()).min_pair( clipped_ratio.clone() * advantage_tensor.clone());
+                let clipped_ratio = ratio.clone().clamp(1.0 - hp.ppo_epsilon, 1.0 + hp.ppo_epsilon);
+                let clipped_product = (ratio * advantage_tensor.clone()).min_pair(clipped_ratio * advantage_tensor.clone());
                 clipped_product.mean().neg()
             } else {
                 let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
                 product.mean().neg()
             };
-            let loss = pure_loss.clone() + ENTROPY_COEFF * entropy.clone().neg();
+            let loss = pure_loss.clone() + hp.entropy_coeff * entropy.clone().neg();
 
             if *step % 100 == 0 {
                 let loss_val = pure_loss.clone().into_scalar().to_f64();
@@ -653,7 +646,7 @@ fn train_steps_on_thread(
         };
 
         let net = inner.policy_net.take().unwrap();
-        let net = inner.policy_optim.step(LEARNING_RATE, net, grads);
+        let net = inner.policy_optim.step(hp.learning_rate, net, grads);
         inner.policy_net = Some(net);
         *step += 1;
     }
@@ -670,6 +663,7 @@ pub fn spawn_training_thread(
     net_generation: Arc<AtomicUsize>,
     run_dir: String,
     initial_step: usize,
+    hp: HyperParams,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut inner = inner;
@@ -682,18 +676,34 @@ pub fn spawn_training_thread(
         let mut samples_since_log: usize = 0;
         let mut steps_since_log: usize = 0;
 
+        // Log all hyperparameters to TensorBoard at step 0 so they appear in every run.
+        writer.add_scalar("hparams/learning_rate",        hp.learning_rate as f32,        0);
+        writer.add_scalar("hparams/batch_size",           hp.batch_size as f32,           0);
+        writer.add_scalar("hparams/gae_lambda",           hp.gae_lambda,                  0);
+        writer.add_scalar("hparams/discount_factor",      hp.discount_factor,             0);
+        writer.add_scalar("hparams/entropy_coeff",        hp.entropy_coeff,               0);
+        writer.add_scalar("hparams/ppo_epsilon",          hp.ppo_epsilon,                 0);
+        writer.add_scalar("hparams/death_penalty",        hp.death_penalty as f32,        0);
+        writer.add_scalar("hparams/net_hidden_dim",       hp.net_hidden_dim as f32,       0);
+        writer.add_scalar("hparams/net_num_objects",      hp.net_num_objects as f32,      0);
+        writer.add_scalar("hparams/max_trajectory_length", hp.max_trajectory_length as f32, 0);
+        writer.add_scalar("hparams/frame_sgd_steps",      hp.frame_sgd_steps as f32,      0);
+        writer.add_scalar("hparams/death_sgd_steps",      hp.death_sgd_steps as f32,      0);
+        writer.add_scalar("hparams/use_value_net",        hp.use_value_net as u8 as f32,  0);
+        writer.add_scalar("hparams/use_ppo_clip",         hp.use_ppo_clip  as u8 as f32,  0);
+
         loop {
             // Block up to one frame waiting for a new trajectory.
             match traj_rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(traj) => {
                     samples_since_log += traj.states.len();
                     process_trajectory_on_thread(
-                        &traj, &inner, &mut data_buffer, &device, &mut writer, step,
+                        &traj, &inner, &mut data_buffer, &device, &mut writer, step, &hp,
                     );
                     let step_before = step;
                     train_steps_on_thread(
                         &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
-                        DEATH_SGD_STEPS, &mut stats,
+                        hp.death_sgd_steps, &mut stats, &hp,
                     );
                     steps_since_log += step - step_before;
                 }
@@ -709,7 +719,7 @@ pub fn spawn_training_thread(
             let step_before = step;
             train_steps_on_thread(
                 &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
-                FRAME_SGD_STEPS, &mut stats,
+                hp.frame_sgd_steps, &mut stats, &hp,
             );
             steps_since_log += step - step_before;
 
@@ -719,9 +729,9 @@ pub fn spawn_training_thread(
             *inference_policy.lock().unwrap() = updated;
             net_generation.fetch_add(1, Ordering::Relaxed);
 
-            // Throughput logging every 10 seconds.
+            // Throughput logging every 60 seconds.
             let elapsed = last_throughput_log.elapsed();
-            if elapsed >= Duration::from_secs(10) {
+            if elapsed >= Duration::from_secs(60) {
                 let secs = elapsed.as_secs_f32();
                 let sps = samples_since_log as f32 / secs;
                 let gps = steps_since_log as f32 / secs;
@@ -731,6 +741,7 @@ pub fn spawn_training_thread(
                 samples_since_log = 0;
                 steps_since_log = 0;
                 last_throughput_log = Instant::now();
+                save_rlinner(&inner, &run_dir, step, &data_buffer);
             }
         }
     })
@@ -748,6 +759,7 @@ fn log_softmax_cpu(logits: &[f32]) -> Vec<f32> {
 
 pub fn record_trajectories(
     rl: Res<RLResource>,
+    hp: Res<HyperParams>,
     config: Res<SimConfig>,
     mut local: Local<(usize, Option<RLNet<AiBackend>>)>,
     mut param_set: ParamSet<(
@@ -786,7 +798,6 @@ pub fn record_trajectories(
         .collect();
 
     // Pass 1: build a ShipState and flat_state for every enemy ship.
-    // Uses p0 read-only (.iter() on a &mut Query gives &Component access).
     let mut ship_data: Vec<(Entity, ShipState, Vec<f32>)> = Vec::new();
     for (entity, tf, vel_comp, _traj, ship_powerups, fire_cooldown) in param_set.p0().iter() {
         let ship_pos = tf.translation.truncate();
@@ -824,7 +835,7 @@ pub fn record_trajectories(
             objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Asteroid });
         }
 
-        let closest_objects = smallest_by_key(&objects, NET_NUM_OBJECTS, |o| {
+        let closest_objects = smallest_by_key(&objects, hp.net_num_objects, |o| {
             let dx = o.pos.x;
             let dy = o.pos.y;
             ordered_float::OrderedFloat(dx * dx + dy * dy)
@@ -836,20 +847,20 @@ pub fn record_trajectories(
             laser_cooldown_remaining: fire_cooldown.0.remaining_secs(),
             objects: closest_objects,
         };
-        let flat_state = state_to_flat_vector(&state);
+        let flat_state = state_to_flat_vector(&state, hp.net_num_objects);
         ship_data.push((entity, state, flat_state));
     }
     // p0 borrow is dropped here; it can be re-acquired mutably below.
 
     if ship_data.is_empty() { return; }
 
-    // Single batched forward pass: [N, NET_NUM_OBJECTS, NET_INPUT_DIM] → [N, POLICY_OUTPUT_DIM].
+    // Single batched forward pass: [N, net_num_objects, NET_INPUT_DIM] → [N, POLICY_OUTPUT_DIM].
     let n = ship_data.len();
     let batch_flat: Vec<f32> = ship_data.iter()
         .flat_map(|(_, _, fs)| fs.iter().cloned())
         .collect();
     let input = Tensor::<AiBackend, 3>::from_data(
-        TensorData::new(batch_flat, [n, NET_NUM_OBJECTS, NET_INPUT_DIM]),
+        TensorData::new(batch_flat, [n, hp.net_num_objects, NET_INPUT_DIM]),
         &rl.device,
     );
     let all_logits: Vec<f32> = inference_net.forward(input)

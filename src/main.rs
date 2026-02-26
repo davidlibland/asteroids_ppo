@@ -1,6 +1,7 @@
 mod asteroid;
 mod collision;
 mod components;
+mod config;
 mod constants;
 mod enemy;
 mod experiment;
@@ -16,26 +17,25 @@ use bevy::prelude::*;
 use burn::tensor::backend::Backend;
 use burn::module::AutodiffModule;
 use burn::optim::AdamConfig;
+use clap::Parser;
 use std::sync::atomic::AtomicUsize;
 
+use config::{Cli, load_config};
 use constants::*;
 use components::*;
 use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, TrainBackend};
 
 fn main() {
-    // --- CLI args ---
-    let args: Vec<String> = std::env::args().collect();
-    let headless = args.iter().any(|a| a == "--headless");
-    let fresh    = args.iter().any(|a| a == "--fresh");
-    let n_ships: u32 = args.iter()
-        .position(|a| a == "--ships")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(if headless { 32 } else { INITIAL_ENEMY_SHIPS });
+    let cli = Cli::parse();
+    let hp = load_config(&cli);
+
+    let headless = cli.headless;
+    let fresh    = cli.fresh;
+    let n_ships: u32 = cli.ships.unwrap_or(if headless { 32 } else { INITIAL_ENEMY_SHIPS });
 
     let device: <AiBackend as Backend>::Device = Default::default();
-    let policy_net = RLNet::<TrainBackend>::new(&device, POLICY_OUTPUT_DIM);
-    let value_net  = RLNet::<TrainBackend>::new(&device, 1);
+    let policy_net = RLNet::<TrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
+    let value_net  = RLNet::<TrainBackend>::new(&device, hp.net_hidden_dim, 1);
     let policy_optimizer: RLOptim = AdamConfig::new().init();
     let value_optimizer:  RLOptim = AdamConfig::new().init();
 
@@ -46,7 +46,7 @@ fn main() {
         value_optim:  value_optimizer,
     };
 
-    let setup = experiment::setup_run(fresh, &mut inner);
+    let setup = experiment::setup_run(fresh, &mut inner, &hp);
 
     let initial_inference = inner.policy_net.as_ref().unwrap().valid();
     let inference_policy: std::sync::Arc<std::sync::Mutex<RLNet<AiBackend>>> =
@@ -63,6 +63,7 @@ fn main() {
         std::sync::Arc::clone(&net_generation),
         setup.run_dir,
         setup.initial_step,
+        hp.clone(),
     );
 
     let rl_resource = RLResource {
@@ -129,6 +130,7 @@ fn main() {
         .insert_resource(LaserCooldown(Timer::from_seconds(LASER_COOLDOWN, TimerMode::Once)))
         .insert_resource(rl_resource)
         .insert_resource(sim_config)
+        .insert_resource(hp)
         .init_resource::<collision::SpatialGrid>()
         .add_systems(Startup, game::setup)
         .add_systems(OnEnter(GameState::Playing), game::spawn_wave)

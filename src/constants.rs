@@ -38,21 +38,9 @@ pub const POWER_UP_BLINK_START: f32 = 1.5;
 pub const SMALL_ASTEROID_PICKUP_CHANCE: f32 = 0.3;
 pub const RAPID_FIRE_DURATION: f32 = 8.0;
 pub const RAPID_FIRE_COOLDOWN: f32 = 0.08;
-
-// Policy network architecture dimensions
-pub const NET_NUM_OBJECTS: usize = 4;
-pub const NET_INPUT_DIM: usize = 12; // 2 (pos) + 2 (vel) + 1 (own speed) + 1 (laser cooldown) + 2 (powerup bits) + 4 (one-hot kind)
-pub const NET_HIDDEN_DIM: usize = 128;
-pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
-
-// RL constants
-pub const GAE_LAMBDA: f32 = 0.95;
-pub const ENTROPY_COEFF: f32 = 0.01;
-pub const DISCOUNT_FACTOR: f32 = 0.99;
-pub const DEALTH_PENALTY: i32 = -200;
 pub const POWERUP_REWARD: i32 = 50;
-pub const MAX_TRAJECTORY_LENGTH: usize = 50_000;
-pub const FRAME_SGD_STEPS: usize = 32;
-pub const DEATH_SGD_STEPS: usize = 64;
-pub const LEARNING_RATE: f64 = 3e-4;
-pub const BATCH_SIZE: usize = 1024;
+
+// Policy network fixed dimensions (determined by game state encoding and action space;
+// not tuneable without changing the input/output format).
+pub const NET_INPUT_DIM: usize = 12; // 2 (pos) + 2 (vel) + 1 (own speed) + 1 (laser cooldown) + 2 (powerup bits) + 4 (one-hot kind)
+pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
