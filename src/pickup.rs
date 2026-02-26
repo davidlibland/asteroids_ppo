@@ -24,6 +24,28 @@ pub fn spawn_gold(
     ));
 }
 
+/// Spawn 0..=min(MAX_GOLD_FROM_SHIP, ship_score/GOLD_POINTS) gold pieces at `pos`.
+/// Returns the number of gold pieces spawned (for score deduction on the player).
+pub fn spawn_gold_drops(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<ColorMaterial>>,
+    pos: Vec2,
+    ship_score: u32,
+) -> u32 {
+    let max_drops = (ship_score / GOLD_POINTS).min(MAX_GOLD_FROM_SHIP);
+    if max_drops == 0 { return 0; }
+    let mut rng = rand::thread_rng();
+    let count = rng.gen_range(0..=max_drops);
+    for _ in 0..count {
+        let angle = rng.gen_range(0.0..std::f32::consts::TAU);
+        let speed = rng.gen_range(20.0..60.0_f32);
+        let vel = Vec2::new(angle.cos(), angle.sin()) * speed;
+        spawn_gold(commands, meshes, materials, pos, vel);
+    }
+    count
+}
+
 pub fn spawn_powerup(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,

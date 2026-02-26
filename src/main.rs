@@ -228,7 +228,7 @@ fn launch_app<B>(
                 collision::laser_asteroid_collision,
                 collision::laser_enemy_ship_collision,
                 collision::ship_asteroid_collision,
-                collision::ship_enemy_ship_collision,
+                // collision::ship_enemy_ship_collision,
                 collision::laser_player_ship_collision,
                 game::respawn_player,
                 ui::update_score_ui,

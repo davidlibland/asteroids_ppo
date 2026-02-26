@@ -5,7 +5,7 @@ use crate::components::*;
 use crate::utils::{random_edge_position, random_velocity};
 use crate::rl::{RLResource, Trajectory, validate_trajectory};
 use crate::asteroid::spawn_asteroid;
-use crate::pickup::maybe_spawn_pickup;
+use crate::pickup::{maybe_spawn_pickup, spawn_gold_drops};
 
 fn rotate_vec2(v: Vec2, angle: f32) -> Vec2 {
     let (s, c) = angle.sin_cos();
@@ -194,16 +194,19 @@ pub fn laser_asteroid_collision(
 /// Player lasers (owner == None) hitting enemy ships.
 pub fn laser_enemy_ship_collision(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     mut score: ResMut<Score>,
+    mut tot_enemy_score: ResMut<TotalEnemyScore>,
     rl_resource: Res<RLResource>,
     grid: Res<SpatialGrid>,
     laser_query: Query<(Entity, &Transform, &Laser)>,
-    traj_query: Query<&Trajectory, With<EnemyShip>>,
+    mut traj_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
+    // mut owner_query: Query<(&mut EnemyScore, &mut Trajectory), With<EnemyShip>>,
 ) {
     let mut hit_lasers: HashSet<Entity> = HashSet::new();
     let mut hit_enemies: HashSet<Entity> = HashSet::new();
     for (laser_entity, laser_tf, laser) in &laser_query {
-        if laser.owner.is_some() { continue; }
         if hit_lasers.contains(&laser_entity) { continue; }
         let lpos = laser_tf.translation.truncate();
         for (enemy_entity, epos) in grid.nearby_ships(lpos) {
@@ -212,11 +215,29 @@ pub fn laser_enemy_ship_collision(
                 hit_lasers.insert(laser_entity);
                 hit_enemies.insert(enemy_entity);
                 commands.entity(laser_entity).despawn();
-                if let Ok(trajectory) = traj_query.get(enemy_entity) {
+                // Read enemy score before despawn for gold drops.
+                let enemy_score_val = traj_query.get(enemy_entity)
+                    .map(|(es, _)| es.0).unwrap_or(0);
+                if let Ok((_, trajectory)) = traj_query.get(enemy_entity) {
                     validate_trajectory(trajectory, &rl_resource);
                 }
                 commands.entity(enemy_entity).despawn();
-                score.0 += ENEMY_SHIP_POINTS;
+                spawn_gold_drops(&mut commands, &mut meshes, &mut materials, epos, enemy_score_val);
+
+                // Credit the player with points for destroying the enemy ship, but only if
+                // the laser was theirs (owner == None).
+                match laser.owner {
+                    None => { score.0 += ENEMY_SHIP_POINTS; }
+                    Some((owner_entity, fired_at_step)) => {
+                        if let Ok((mut escore, mut traj)) = traj_query.get_mut(owner_entity) {
+                            escore.0 += ENEMY_SHIP_POINTS;
+                            tot_enemy_score.0 += ENEMY_SHIP_POINTS;
+                            if fired_at_step < traj.rewards.len() {
+                                traj.rewards[fired_at_step] += ENEMY_SHIP_POINTS as i32;
+                            }
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -226,7 +247,10 @@ pub fn laser_enemy_ship_collision(
 /// Enemy lasers (owner == Some) hitting the player ship.
 pub fn laser_player_ship_collision(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     state: Res<State<GameState>>,
+    mut score: ResMut<Score>,
     mut tot_enemy_score: ResMut<TotalEnemyScore>,
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
@@ -251,6 +275,9 @@ pub fn laser_player_ship_collision(
                     traj.rewards[fired_at_step] += ENEMY_SHIP_POINTS as i32;
                 }
             }
+            // Drop gold from the player and deduct from score.
+            let dropped = spawn_gold_drops(&mut commands, &mut meshes, &mut materials, spos, score.0);
+            score.0 = score.0.saturating_sub(dropped * GOLD_POINTS);
             commands.entity(ship_entity).despawn();
             if lives.0 > 0 {
                 lives.0 -= 1;
@@ -267,20 +294,25 @@ pub fn laser_player_ship_collision(
 /// Any ship (player or enemy) colliding with an asteroid.
 pub fn ship_asteroid_collision(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     state: Res<State<GameState>>,
+    mut score: ResMut<Score>,
     mut next_state: ResMut<NextState<GameState>>,
     mut lives: ResMut<Lives>,
     mut respawn_timer: ResMut<RespawnTimer>,
     rl_resource: Res<RLResource>,
     grid: Res<SpatialGrid>,
-    ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&Trajectory>), (With<Ship>, Without<NeedsShipMesh>)>,
+    ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&Trajectory>, Option<&EnemyScore>), (With<Ship>, Without<NeedsShipMesh>)>,
 ) {
-    for (entity, ship_tf, player_ship, traj) in &ship_query {
+    for (entity, ship_tf, player_ship, traj, enemy_score) in &ship_query {
         if player_ship.is_some() && *state.get() != GameState::Playing { continue; }
         let spos = ship_tf.translation.truncate();
         for entry in grid.nearby_asteroids(spos) {
             if spos.distance(entry.pos) < entry.radius + 10.0 {
                 if player_ship.is_some() {
+                    let dropped = spawn_gold_drops(&mut commands, &mut meshes, &mut materials, spos, score.0);
+                    score.0 = score.0.saturating_sub(dropped * GOLD_POINTS);
                     commands.entity(entity).despawn();
                     if lives.0 > 0 {
                         lives.0 -= 1;
@@ -291,6 +323,8 @@ pub fn ship_asteroid_collision(
                     }
                     return;
                 } else {
+                    let ship_score = enemy_score.map(|es| es.0).unwrap_or(0);
+                    spawn_gold_drops(&mut commands, &mut meshes, &mut materials, spos, ship_score);
                     if let Some(traj) = traj {
                         validate_trajectory(traj, &rl_resource);
                     }
@@ -302,30 +336,35 @@ pub fn ship_asteroid_collision(
     }
 }
 
-/// Player ship colliding with an enemy ship.
-pub fn ship_enemy_ship_collision(
-    mut commands: Commands,
-    state: Res<State<GameState>>,
-    mut next_state: ResMut<NextState<GameState>>,
-    mut lives: ResMut<Lives>,
-    mut respawn_timer: ResMut<RespawnTimer>,
-    grid: Res<SpatialGrid>,
-    ship_query: Query<(Entity, &Transform), (With<PlayerShip>, Without<NeedsShipMesh>)>,
-) {
-    if *state.get() != GameState::Playing { return; }
-    let Ok((ship_entity, ship_tf)) = ship_query.get_single() else { return };
-    let spos = ship_tf.translation.truncate();
-    for (_, epos) in grid.nearby_ships(spos) {
-        if spos.distance(epos) < ENEMY_SHIP_RADIUS + 10.0 {
-            commands.entity(ship_entity).despawn();
-            if lives.0 > 0 {
-                lives.0 -= 1;
-                respawn_timer.0.reset();
-                next_state.set(GameState::Dead);
-            } else {
-                next_state.set(GameState::GameOver);
-            }
-            return;
-        }
-    }
-}
+// /// Player ship colliding with an enemy ship.
+// pub fn ship_enemy_ship_collision(
+//     mut commands: Commands,
+//     mut meshes: ResMut<Assets<Mesh>>,
+//     mut materials: ResMut<Assets<ColorMaterial>>,
+//     state: Res<State<GameState>>,
+//     mut score: ResMut<Score>,
+//     mut next_state: ResMut<NextState<GameState>>,
+//     mut lives: ResMut<Lives>,
+//     mut respawn_timer: ResMut<RespawnTimer>,
+//     grid: Res<SpatialGrid>,
+//     ship_query: Query<(Entity, &Transform), (With<PlayerShip>, Without<NeedsShipMesh>)>,
+// ) {
+//     if *state.get() != GameState::Playing { return; }
+//     let Ok((ship_entity, ship_tf)) = ship_query.get_single() else { return };
+//     let spos = ship_tf.translation.truncate();
+//     for (_, epos) in grid.nearby_ships(spos) {
+//         if spos.distance(epos) < ENEMY_SHIP_RADIUS + 10.0 {
+//             let dropped = spawn_gold_drops(&mut commands, &mut meshes, &mut materials, spos, score.0);
+//             score.0 = score.0.saturating_sub(dropped * GOLD_POINTS);
+//             commands.entity(ship_entity).despawn();
+//             if lives.0 > 0 {
+//                 lives.0 -= 1;
+//                 respawn_timer.0.reset();
+//                 next_state.set(GameState::Dead);
+//             } else {
+//                 next_state.set(GameState::GameOver);
+//             }
+//             return;
+//         }
+//     }
+// }
