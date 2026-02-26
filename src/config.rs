@@ -44,7 +44,15 @@ pub struct HyperParams {
     pub frame_sgd_steps: usize,
     pub death_sgd_steps: usize,
     pub learning_rate: f64,
+    /// Separate learning rate for the value network (can be higher than policy lr).
+    pub value_lr: f64,
+    /// Number of value network gradient steps taken per policy gradient step.
+    pub value_sgd_multiplier: usize,
     pub batch_size: usize,
+
+    // --- Value loss ---
+    /// Delta parameter for Huber loss on value function (controls quadratic/linear threshold).
+    pub huber_delta: f32,
 
     // --- Algorithm flags ---
     pub use_value_net: bool,
@@ -73,7 +81,10 @@ impl Default for HyperParams {
             frame_sgd_steps: 32,
             death_sgd_steps: 64,
             learning_rate: 3e-4,
+            value_lr: 1e-3,
+            value_sgd_multiplier: 3,
             batch_size: 1024,
+            huber_delta: 10.0,
             use_value_net: true,
             use_ppo_clip: true,
             infer_device: DeviceChoice::Cpu,
@@ -115,7 +126,10 @@ pub struct Cli {
     #[arg(long)] pub frame_sgd_steps: Option<usize>,
     #[arg(long)] pub death_sgd_steps: Option<usize>,
     #[arg(long)] pub learning_rate: Option<f64>,
+    #[arg(long)] pub value_lr: Option<f64>,
+    #[arg(long)] pub value_sgd_multiplier: Option<usize>,
     #[arg(long)] pub batch_size: Option<usize>,
+    #[arg(long)] pub huber_delta: Option<f32>,
     #[arg(long)] pub use_value_net: Option<bool>,
     #[arg(long)] pub use_ppo_clip: Option<bool>,
     #[arg(long, value_enum)] pub infer_device: Option<DeviceChoice>,
@@ -165,7 +179,10 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     if let Some(v) = cli.frame_sgd_steps       { hp.frame_sgd_steps       = v; }
     if let Some(v) = cli.death_sgd_steps       { hp.death_sgd_steps       = v; }
     if let Some(v) = cli.learning_rate         { hp.learning_rate         = v; }
+    if let Some(v) = cli.value_lr             { hp.value_lr              = v; }
+    if let Some(v) = cli.value_sgd_multiplier { hp.value_sgd_multiplier  = v; }
     if let Some(v) = cli.batch_size            { hp.batch_size            = v; }
+    if let Some(v) = cli.huber_delta           { hp.huber_delta           = v; }
     if let Some(v) = cli.use_value_net         { hp.use_value_net         = v; }
     if let Some(v) = cli.use_ppo_clip          { hp.use_ppo_clip          = v; }
     if let Some(v) = cli.infer_device          { hp.infer_device          = v; }

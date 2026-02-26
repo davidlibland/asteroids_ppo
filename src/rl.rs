@@ -560,7 +560,7 @@ fn process_trajectory_on_thread<B>(
 
     let sar_list: Vec<StateActionReward> = flat_states.into_iter()
         .zip(traj.actions.iter())
-        .zip(advantages)
+        .zip(advantages.clone())
         .zip(value_targets)
         .zip(old_log_probs)
         .map(|((((flat_state, action), advantage), value_target), old_log_prob)| StateActionReward {
@@ -578,8 +578,20 @@ fn process_trajectory_on_thread<B>(
         data_buffer.drain(..drain_len);
     }
 
-    let total_return: f32 = traj.rewards.iter().sum::<i32>() as f32 + hp.death_penalty as f32;
-    writer.add_scalar("reward", total_return, step);
+    let score_return: f32 = traj.rewards.iter().sum::<i32>() as f32;
+    let total_return: f32 = score_return.clone() + hp.death_penalty as f32;
+    let traj_length = traj.states.len() as f32;
+    writer.add_scalar("reward/total", total_return, step);
+    writer.add_scalar("reward/score_pf", score_return.clone()/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/score", score_return, step);
+    writer.add_scalar("reward/trajectory_length", traj_length, step);
+    // Compute the explained variance:
+    if hp.use_value_net {
+        let var_returns = advantages.clone().iter().zip(&values).map(|(a, v)| (a - v).powi(2)).sum::<f32>() / t as f32;
+        let var_residuals = advantages.iter().map(|&a| a.powi(2)).sum::<f32>() / t as f32;
+        let explained_var = 1.0 - var_residuals / (var_returns + 1e-8);
+        writer.add_scalar("train/explained_variance", explained_var, step);
+    }
 }
 
 /// Accumulator for per-batch advantage diagnostics.  Advantage stats are summed
@@ -652,24 +664,32 @@ fn train_steps_on_thread<B>(
             (states, advantages, value_targets, old_log_probs, ti, ui, li, raw_advantages)
         };
 
-        // Value net: train against pre-computed GAE targets.
+        // Value net: Huber loss against pre-computed GAE targets, trained
+        // value_sgd_multiplier times per policy step.
         if hp.use_value_net {
-            let value_grads = {
-                let net = inner.value_net.as_ref().unwrap();
-                let values = net.forward(states_tensor.clone());
-                let value_loss = (values - value_target_tensor).square().mean();
+            for vi in 0..hp.value_sgd_multiplier {
+                let value_grads = {
+                    let net = inner.value_net.as_ref().unwrap();
+                    let values = net.forward(states_tensor.clone());
+                    let diff = values - value_target_tensor.clone();
+                    let abs_diff = diff.abs();
+                    // Huber: quadratic for |e| <= delta, linear beyond.
+                    let small_part = abs_diff.clone().clamp(0.0, hp.huber_delta).square() * 0.5;
+                    let large_part = (abs_diff - hp.huber_delta).clamp(0.0, 1e9_f32) * hp.huber_delta;
+                    let value_loss = (small_part + large_part).mean();
 
-                if *step % 100 == 0 {
-                    let v = value_loss.clone().into_scalar().to_f64();
-                    writer.add_scalar("train/value_loss", v as f32, *step);
-                }
+                    if *step % 100 == 0 && vi == 0 {
+                        let v = value_loss.clone().into_scalar().to_f64();
+                        writer.add_scalar("train/value_loss", v as f32, *step);
+                    }
 
-                let raw = value_loss.backward();
-                GradientsParams::from_grads(raw, net)
-            };
-            let value_net = inner.value_net.take().unwrap();
-            let value_net = inner.value_optim.step(hp.learning_rate, value_net, value_grads);
-            inner.value_net = Some(value_net);
+                    let raw = value_loss.backward();
+                    GradientsParams::from_grads(raw, net)
+                };
+                let value_net = inner.value_net.take().unwrap();
+                let value_net = inner.value_optim.step(hp.value_lr, value_net, value_grads);
+                inner.value_net = Some(value_net);
+            }
         }
 
         // Policy net: PPO or REINFORCE loss with GAE advantage.
@@ -688,7 +708,8 @@ fn train_steps_on_thread<B>(
                 - thrust_lps.clone().mul(thrust_lps.exp()).sum_dim(1)
                 - laser_lps.clone().mul(laser_lps.exp()).sum_dim(1)).mean();
             let pure_loss = if hp.use_ppo_clip {
-                let ratio = (log_prob - old_log_probs).exp();
+                let log_prob_diff = log_prob - old_log_probs;
+                let ratio = log_prob_diff.clone().exp();
 
                 // Advantage stats: raw_advantages is already a CPU Vec, accumulate every step.
                 let adv_mean = raw_advantages.iter().map(|&x| x as f64).sum::<f64>()
@@ -716,6 +737,10 @@ fn train_steps_on_thread<B>(
                     writer.add_scalar("train/mean_ratio",   mean_ratio   as f32, *step);
                     writer.add_scalar("train/frac_clipped", frac_clipped as f32, *step);
                     writer.add_scalar("train/frac_no_grad", frac_no_grad as f32, *step);
+
+                    // KL divergence between old and new policy (for diagnostics, not used in the loss).
+                    let kl_divergence = -log_prob_diff.mean().into_scalar().to_f32();
+                    writer.add_scalar("train/kl_divergence", kl_divergence, *step);
                 }
 
                 let clipped_ratio = ratio.clone().clamp(1.0 - hp.ppo_epsilon, 1.0 + hp.ppo_epsilon);
@@ -794,6 +819,9 @@ where
         writer.add_scalar("hparams/death_sgd_steps",      hp.death_sgd_steps as f32,      0);
         writer.add_scalar("hparams/use_value_net",        hp.use_value_net as u8 as f32,  0);
         writer.add_scalar("hparams/use_ppo_clip",         hp.use_ppo_clip  as u8 as f32,  0);
+        writer.add_scalar("hparams/value_lr",             hp.value_lr as f32,             0);
+        writer.add_scalar("hparams/value_sgd_multiplier", hp.value_sgd_multiplier as f32, 0);
+        writer.add_scalar("hparams/huber_delta",          hp.huber_delta,                 0);
 
         loop {
             match traj_rx.recv_timeout(Duration::from_millis(16)) {

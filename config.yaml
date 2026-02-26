@@ -12,11 +12,11 @@ net_hidden_dim: 128
 net_num_objects: 4
 
 # --- Returns / GAE ---
-gae_lambda: 0.95
+gae_lambda: 0.9
 discount_factor: 0.99
 
 # --- Losses ---
-entropy_coeff: 0.01
+entropy_coeff: 0.003
 ppo_epsilon: 0.2
 
 # --- Rewards ---
@@ -24,15 +24,24 @@ ppo_epsilon: 0.2
 death_penalty: -200
 
 # --- Replay buffer ---
-max_trajectory_length: 50000
+max_trajectory_length: 15000
 
 # --- SGD schedule ---
 # Gradient steps taken after each trajectory is received (death event).
 death_sgd_steps: 64
 # Gradient steps taken every frame in steady-state (buffer-warm).
-frame_sgd_steps: 32
+frame_sgd_steps: 8
 learning_rate: 0.0003
+# Separate (typically higher) learning rate for the value network.
+value_lr: 0.001
+# Number of value gradient steps taken per policy gradient step.
+value_sgd_multiplier: 3
 batch_size: 1024
+
+# --- Value loss ---
+# Huber loss delta: quadratic for errors < delta, linear beyond.
+# Set relative to your typical return magnitude.
+huber_delta: 10.0
 
 # --- Algorithm flags ---
 use_value_net: true
