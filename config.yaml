@@ -32,8 +32,12 @@ death_sgd_steps: 64
 # Gradient steps taken every frame in steady-state (buffer-warm).
 frame_sgd_steps: 32
 learning_rate: 0.0003
-batch_size: 32
+batch_size: 1024
 
 # --- Algorithm flags ---
 use_value_net: true
 use_ppo_clip: true
+
+# Device selection
+infer_device: cpu
+train_device: gpu

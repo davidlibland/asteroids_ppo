@@ -3,6 +3,15 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use bevy::prelude::Resource;
 
+/// Which compute device to use for inference or training.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceChoice {
+    #[default]
+    Gpu,
+    Cpu,
+}
+
 /// All tuneable hyperparameters for the RL training run.
 ///
 /// Layer order (lowest → highest priority):
@@ -40,6 +49,14 @@ pub struct HyperParams {
     // --- Algorithm flags ---
     pub use_value_net: bool,
     pub use_ppo_clip: bool,
+
+    // --- Device selection ---
+    /// Backend used for policy inference on the game thread (gpu or cpu).
+    #[serde(default)]
+    pub infer_device: DeviceChoice,
+    /// Backend used for training in the background thread (gpu or cpu).
+    #[serde(default)]
+    pub train_device: DeviceChoice,
 }
 
 impl Default for HyperParams {
@@ -59,6 +76,8 @@ impl Default for HyperParams {
             batch_size: 1024,
             use_value_net: true,
             use_ppo_clip: true,
+            infer_device: DeviceChoice::Cpu,
+            train_device: DeviceChoice::Gpu,
         }
     }
 }
@@ -99,6 +118,8 @@ pub struct Cli {
     #[arg(long)] pub batch_size: Option<usize>,
     #[arg(long)] pub use_value_net: Option<bool>,
     #[arg(long)] pub use_ppo_clip: Option<bool>,
+    #[arg(long, value_enum)] pub infer_device: Option<DeviceChoice>,
+    #[arg(long, value_enum)] pub train_device: Option<DeviceChoice>,
 }
 
 /// Load and merge hyperparameters:
@@ -147,6 +168,8 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     if let Some(v) = cli.batch_size            { hp.batch_size            = v; }
     if let Some(v) = cli.use_value_net         { hp.use_value_net         = v; }
     if let Some(v) = cli.use_ppo_clip          { hp.use_ppo_clip          = v; }
+    if let Some(v) = cli.infer_device          { hp.infer_device          = v; }
+    if let Some(v) = cli.train_device          { hp.train_device          = v; }
 
     hp
 }

@@ -1,7 +1,12 @@
-use bevy::{prelude::*};
+use bevy::prelude::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use burn::{backend::{Autodiff, wgpu::Wgpu}, nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig}, prelude::*};
+use burn::{
+    backend::{Autodiff, ndarray::NdArray, wgpu::Wgpu},
+    nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
+    prelude::*,
+};
+use burn::tensor::backend::AutodiffBackend;
 use burn::module::AutodiffModule;
 use burn::module::Initializer;
 use burn::optim::{Adam, GradientsParams, Optimizer};
@@ -103,15 +108,20 @@ impl Trajectory {
     }
 }
 
+// --- Backend type aliases ---
+
+/// GPU inference backend (game thread, default).
+pub type GpuInferBackend = Wgpu;
+/// GPU training backend (background thread, default).
+pub type GpuTrainBackend = Autodiff<Wgpu>;
+/// CPU inference backend (game thread, low-latency option).
+pub type CpuInferBackend = NdArray;
+/// CPU training backend (background thread, no-GPU option).
+pub type CpuTrainBackend = Autodiff<NdArray>;
+
 // --- Policy & Value Network ---
 
 /// The WGPU/Metal backend used for all policy inference.
-pub type AiBackend = Wgpu;
-/// Autodiff wrapper around AiBackend; used during training.
-pub type TrainBackend = Autodiff<AiBackend>;
-/// Concrete optimizer type for the policy network.
-pub type RLOptim = OptimizerAdaptor<Adam, RLNet<TrainBackend>, TrainBackend>;
-
 
 #[derive(Module, Debug)]
 pub struct ResNetBlock<B: Backend> {
@@ -185,12 +195,88 @@ impl<B: Backend> RLNet<B> {
     }
 }
 
+// --- InferenceNet: runtime-dispatch wrapper for the game thread ---
+
+/// Holds the inference policy net for the game thread.
+/// Dispatch on the variant to run on GPU or CPU without any compile-time coupling
+/// between inference and training backends.
+pub enum InferenceNet {
+    Gpu(RLNet<GpuInferBackend>),
+    Cpu(RLNet<CpuInferBackend>),
+}
+
+impl InferenceNet {
+    /// Run a batched forward pass.  `batch_flat` is a flattened
+    /// `[n, num_objects, NET_INPUT_DIM]` tensor; returns flat `[n, POLICY_OUTPUT_DIM]`.
+    pub fn run_inference(&self, batch_flat: Vec<f32>, n: usize, num_objects: usize) -> Vec<f32> {
+        match self {
+            InferenceNet::Gpu(net) => {
+                let device: <GpuInferBackend as Backend>::Device = Default::default();
+                let input = Tensor::<GpuInferBackend, 3>::from_data(
+                    TensorData::new(batch_flat, [n, num_objects, NET_INPUT_DIM]),
+                    &device,
+                );
+                net.forward(input).into_data().into_vec().expect("logit extraction failed")
+            }
+            InferenceNet::Cpu(net) => {
+                let device: <CpuInferBackend as Backend>::Device = Default::default();
+                let input = Tensor::<CpuInferBackend, 3>::from_data(
+                    TensorData::new(batch_flat, [n, num_objects, NET_INPUT_DIM]),
+                    &device,
+                );
+                net.forward(input).into_data().into_vec().expect("logit extraction failed")
+            }
+        }
+    }
+
+    /// Clone the wrapped net (deep copy of all weights).
+    pub fn deep_clone(&self) -> Self {
+        match self {
+            InferenceNet::Gpu(net) => InferenceNet::Gpu(net.clone()),
+            InferenceNet::Cpu(net) => InferenceNet::Cpu(net.clone()),
+        }
+    }
+}
+
+// --- Byte serialization helpers for cross-backend weight sync ---
+
+/// Serialize any inference-mode net to bytes (backend-agnostic binary format).
+pub fn net_to_bytes<B: Backend>(net: RLNet<B>) -> Vec<u8> {
+    use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
+    let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+    Recorder::<B>::record(&recorder, net.into_record(), ())
+        .expect("failed to serialize net to bytes")
+}
+
+/// Deserialize bytes into a GPU inference net.
+pub fn net_from_bytes_gpu(bytes: Vec<u8>, hidden_dim: usize) -> RLNet<GpuInferBackend> {
+    use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
+    let device: <GpuInferBackend as Backend>::Device = Default::default();
+    let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+    let record = Recorder::<GpuInferBackend>::load(&recorder, bytes, &device)
+        .expect("failed to deserialize GPU net from bytes");
+    RLNet::<GpuInferBackend>::new(&device, hidden_dim, POLICY_OUTPUT_DIM).load_record(record)
+}
+
+/// Deserialize bytes into a CPU inference net.
+pub fn net_from_bytes_cpu(bytes: Vec<u8>, hidden_dim: usize) -> RLNet<CpuInferBackend> {
+    use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
+    let device: <CpuInferBackend as Backend>::Device = Default::default();
+    let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+    let record = Recorder::<CpuInferBackend>::load(&recorder, bytes, &device)
+        .expect("failed to deserialize CPU net from bytes");
+    RLNet::<CpuInferBackend>::new(&device, hidden_dim, POLICY_OUTPUT_DIM).load_record(record)
+}
+
+// --- Generic training state ---
+
 /// The training state owned entirely by the background thread.
-pub struct RLInner {
-    pub policy_net: Option<RLNet<TrainBackend>>,
-    pub value_net: Option<RLNet<TrainBackend>>,
-    pub policy_optim: RLOptim,
-    pub value_optim: RLOptim,
+/// Generic over `B: AutodiffBackend` so the same code runs on either GPU or CPU.
+pub struct RLInner<B: AutodiffBackend> {
+    pub policy_net: Option<RLNet<B>>,
+    pub value_net: Option<RLNet<B>>,
+    pub policy_optim: OptimizerAdaptor<Adam, RLNet<B>, B>,
+    pub value_optim: OptimizerAdaptor<Adam, RLNet<B>, B>,
 }
 
 /// Bevy resource.  Slimmed down to only what the game thread needs:
@@ -199,13 +285,12 @@ pub struct RLInner {
 #[derive(Resource)]
 pub struct RLResource {
     /// Latest policy weights in inference mode; updated by training thread.
-    pub inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    pub inference_policy: Arc<Mutex<InferenceNet>>,
     /// Incremented by the training thread each time inference weights are refreshed.
     /// The game thread uses this to skip cloning the model on frames with no update.
     pub net_generation: Arc<AtomicUsize>,
     /// Non-blocking send: trajectories are dropped if the channel is full.
     pub traj_tx: SyncSender<Trajectory>,
-    pub device: <AiBackend as Backend>::Device,
 }
 
 // --- Helper functions ---
@@ -214,7 +299,11 @@ pub struct RLResource {
 /// data to `dir`.  All experiment state lives in one directory so that a
 /// later run can resume seamlessly.  Errors are printed to stderr but are not
 /// fatal — the game keeps running.
-pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDeque<StateActionReward>) {
+pub fn save_rlinner<B>(inner: &RLInner<B>, dir: &str, step: usize, data_buffer: &VecDeque<StateActionReward>)
+where
+    B: AutodiffBackend,
+    <B as Backend>::Device: Default,
+{
     use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
     use std::path::PathBuf;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
@@ -229,14 +318,14 @@ pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDe
             eprintln!("[rl] Failed to save value net: {e}");
         }
     }
-    if let Err(e) = Recorder::<TrainBackend>::record(
+    if let Err(e) = Recorder::<B>::record(
         &recorder,
         inner.policy_optim.to_record(),
         PathBuf::from(format!("{dir}/policy_optim")),
     ) {
         eprintln!("[rl] Failed to save policy optim: {e}");
     }
-    if let Err(e) = Recorder::<TrainBackend>::record(
+    if let Err(e) = Recorder::<B>::record(
         &recorder,
         inner.value_optim.to_record(),
         PathBuf::from(format!("{dir}/value_optim")),
@@ -263,17 +352,20 @@ pub fn save_rlinner(inner: &RLInner, dir: &str, step: usize, data_buffer: &VecDe
 /// the caller uses this to decide whether to resume the step counter.
 /// Net loading is all-or-nothing: `inner` is only modified when both succeed.
 /// Optimizer loading is best-effort (training can continue from a fresh optimizer).
-pub fn try_load_rlinner(inner: &mut RLInner, dir: &str, net_hidden_dim: usize) -> bool {
+pub fn try_load_rlinner<B>(inner: &mut RLInner<B>, dir: &str, net_hidden_dim: usize) -> bool
+where
+    B: AutodiffBackend,
+    <B as Backend>::Device: Default,
+{
     use burn::optim::AdamConfig;
     use burn::record::{BinFileRecorder, FullPrecisionSettings, Recorder};
     use std::path::PathBuf;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
-    let device: <TrainBackend as Backend>::Device = Default::default();
+    let device: <B as Backend>::Device = Default::default();
 
-    // Load both nets into temporaries first — only commit if both succeed.
-    let policy_result = RLNet::<TrainBackend>::new(&device, net_hidden_dim, POLICY_OUTPUT_DIM)
+    let policy_result = RLNet::<B>::new(&device, net_hidden_dim, POLICY_OUTPUT_DIM)
         .load_file(format!("{dir}/policy"), &recorder, &device);
-    let value_result = RLNet::<TrainBackend>::new(&device, net_hidden_dim, 1)
+    let value_result = RLNet::<B>::new(&device, net_hidden_dim, 1)
         .load_file(format!("{dir}/value"), &recorder, &device);
 
     match (policy_result, value_result) {
@@ -286,8 +378,7 @@ pub fn try_load_rlinner(inner: &mut RLInner, dir: &str, net_hidden_dim: usize) -
         (_, Err(e)) => { eprintln!("[rl] Could not load value net: {e}");  return false; }
     }
 
-    // Optimizer state is best-effort — a missing file just means a fresh optimizer.
-    match Recorder::<TrainBackend>::load(
+    match Recorder::<B>::load(
         &recorder,
         PathBuf::from(format!("{dir}/policy_optim")),
         &device,
@@ -300,7 +391,7 @@ pub fn try_load_rlinner(inner: &mut RLInner, dir: &str, net_hidden_dim: usize) -
         Err(e) => eprintln!("[rl] Could not load policy optim (fresh optimizer): {e}"),
     }
 
-    match Recorder::<TrainBackend>::load(
+    match Recorder::<B>::load(
         &recorder,
         PathBuf::from(format!("{dir}/value_optim")),
         &device,
@@ -417,15 +508,17 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
 // --- Training thread internals ---
 
 /// GAE computation + buffer update.  Runs on the training thread.
-fn process_trajectory_on_thread(
+fn process_trajectory_on_thread<B>(
     traj: &Trajectory,
-    inner: &RLInner,
+    inner: &RLInner<B>,
     data_buffer: &mut VecDeque<StateActionReward>,
-    device: &<AiBackend as Backend>::Device,
+    infer_device: &<B::InnerBackend as Backend>::Device,
     writer: &mut SummaryWriter,
     step: usize,
     hp: &HyperParams,
-) {
+) where
+    B: AutodiffBackend,
+{
     let t = traj.states.len();
     if t == 0 { return; }
 
@@ -437,9 +530,9 @@ fn process_trajectory_on_thread(
     let values: Vec<f32> = if hp.use_value_net {
         let net = inner.value_net.as_ref().unwrap().valid();
         let batch_data: Vec<f32> = flat_states.iter().flat_map(|v| v.iter().cloned()).collect();
-        let input = Tensor::<AiBackend, 3>::from_data(
+        let input = Tensor::<B::InnerBackend, 3>::from_data(
             TensorData::new(batch_data, [t, hp.net_num_objects, NET_INPUT_DIM]),
-            device,
+            infer_device,
         );
         net.forward(input).into_data().into_vec().unwrap()
     } else {
@@ -512,18 +605,19 @@ impl StepStats {
     }
 }
 
-/// Run `n_steps` gradient updates.  Runs on the training thread with direct
-/// (mutex-free) access to nets and buffer.
-fn train_steps_on_thread(
-    inner: &mut RLInner,
+/// Run `n_steps` gradient updates on the training thread.
+fn train_steps_on_thread<B>(
+    inner: &mut RLInner<B>,
     data_buffer: &VecDeque<StateActionReward>,
-    device: &<AiBackend as Backend>::Device,
+    device: &<B as Backend>::Device,
     writer: &mut SummaryWriter,
     step: &mut usize,
     n_steps: usize,
     stats: &mut StepStats,
     hp: &HyperParams,
-) {
+) where
+    B: AutodiffBackend,
+{
     if data_buffer.len() < hp.batch_size { return; }
     let n_data = data_buffer.len();
     let mut rng = rand::thread_rng();
@@ -548,13 +642,13 @@ fn train_steps_on_thread(
             let thrust_idxs: Vec<i64> = batch.iter().map(|s| match s.action.thrust { ThrustAction::On  => 0, ThrustAction::Off => 1 }).collect();
             let laser_idxs: Vec<i64>  = batch.iter().map(|s| match s.action.laser  { LaserAction::Fire => 0, LaserAction::None => 1 }).collect();
 
-            let states        = Tensor::<TrainBackend, 3>::from_data(TensorData::new(state_data,          [hp.batch_size, hp.net_num_objects, NET_INPUT_DIM]), device);
-            let advantages    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(advantage_data,      [hp.batch_size, 1]), device);
-            let value_targets = Tensor::<TrainBackend, 2>::from_data(TensorData::new(value_target_data,   [hp.batch_size, 1]), device);
-            let old_log_probs    = Tensor::<TrainBackend, 2>::from_data(TensorData::new(old_log_prob_data,      [hp.batch_size, 1]), device);
-            let ti = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(turn_idxs,   [hp.batch_size, 1]), device);
-            let ui = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(thrust_idxs, [hp.batch_size, 1]), device);
-            let li = Tensor::<TrainBackend, 2, Int>::from_data(TensorData::new(laser_idxs,  [hp.batch_size, 1]), device);
+            let states        = Tensor::<B, 3>::from_data(TensorData::new(state_data,          [hp.batch_size, hp.net_num_objects, NET_INPUT_DIM]), device);
+            let advantages    = Tensor::<B, 2>::from_data(TensorData::new(advantage_data,      [hp.batch_size, 1]), device);
+            let value_targets = Tensor::<B, 2>::from_data(TensorData::new(value_target_data,   [hp.batch_size, 1]), device);
+            let old_log_probs    = Tensor::<B, 2>::from_data(TensorData::new(old_log_prob_data,      [hp.batch_size, 1]), device);
+            let ti = Tensor::<B, 2, Int>::from_data(TensorData::new(turn_idxs,   [hp.batch_size, 1]), device);
+            let ui = Tensor::<B, 2, Int>::from_data(TensorData::new(thrust_idxs, [hp.batch_size, 1]), device);
+            let li = Tensor::<B, 2, Int>::from_data(TensorData::new(laser_idxs,  [hp.batch_size, 1]), device);
             (states, advantages, value_targets, old_log_probs, ti, ui, li, raw_advantages)
         };
 
@@ -578,7 +672,7 @@ fn train_steps_on_thread(
             inner.value_net = Some(value_net);
         }
 
-        // Policy net: REINFORCE loss with GAE advantage.
+        // Policy net: PPO or REINFORCE loss with GAE advantage.
         let grads = {
             let net = inner.policy_net.as_ref().unwrap();
             let logits = net.forward(states_tensor);                           // [N, 7]
@@ -628,7 +722,7 @@ fn train_steps_on_thread(
                 let clipped_product = (ratio * advantage_tensor.clone()).min_pair(clipped_ratio * advantage_tensor.clone());
                 clipped_product.mean().neg()
             } else {
-                let product: Tensor<TrainBackend, 2> = log_prob * advantage_tensor;
+                let product: Tensor<B, 2> = log_prob * advantage_tensor;
                 product.mean().neg()
             };
             let loss = pure_loss.clone() + hp.entropy_coeff * entropy.clone().neg();
@@ -655,28 +749,37 @@ fn train_steps_on_thread(
 /// Spawn the background training thread.  Returns a join handle (can be ignored).
 /// The thread owns `inner`, `data_buffer`, logging, and pushes weight updates to
 /// `inference_policy` so the game thread always has fresh weights.
-pub fn spawn_training_thread(
-    inner: RLInner,
+pub fn spawn_training_thread<B>(
+    inner: RLInner<B>,
     data_buffer: VecDeque<StateActionReward>,
     traj_rx: Receiver<Trajectory>,
-    inference_policy: Arc<Mutex<RLNet<AiBackend>>>,
+    inference_policy: Arc<Mutex<InferenceNet>>,
     net_generation: Arc<AtomicUsize>,
     run_dir: String,
     initial_step: usize,
     hp: HyperParams,
-) -> std::thread::JoinHandle<()> {
+) -> std::thread::JoinHandle<()>
+where
+    B: AutodiffBackend + Send + 'static,
+    <B as Backend>::Device: Default + Send + Sync,
+    B::InnerBackend: Backend + Send + Sync + 'static,
+    <B::InnerBackend as Backend>::Device: Default + Send + Sync,
+{
     std::thread::spawn(move || {
         let mut inner = inner;
         let mut data_buffer = data_buffer;
         let mut writer = SummaryWriter::new(&run_dir);
         let mut step = initial_step;
         let mut stats = StepStats::new();
-        let device: <AiBackend as Backend>::Device = Default::default();
+        // Device for gradient-bearing tensors (train step).
+        let train_device: <B as Backend>::Device = Default::default();
+        // Device for no-grad passes (value estimate during GAE).
+        let infer_device: <B::InnerBackend as Backend>::Device = Default::default();
         let mut last_throughput_log = Instant::now();
         let mut samples_since_log: usize = 0;
         let mut steps_since_log: usize = 0;
 
-        // Log all hyperparameters to TensorBoard at step 0 so they appear in every run.
+        // Log all hyperparameters to TensorBoard at step 0.
         writer.add_scalar("hparams/learning_rate",        hp.learning_rate as f32,        0);
         writer.add_scalar("hparams/batch_size",           hp.batch_size as f32,           0);
         writer.add_scalar("hparams/gae_lambda",           hp.gae_lambda,                  0);
@@ -693,16 +796,15 @@ pub fn spawn_training_thread(
         writer.add_scalar("hparams/use_ppo_clip",         hp.use_ppo_clip  as u8 as f32,  0);
 
         loop {
-            // Block up to one frame waiting for a new trajectory.
             match traj_rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(traj) => {
                     samples_since_log += traj.states.len();
                     process_trajectory_on_thread(
-                        &traj, &inner, &mut data_buffer, &device, &mut writer, step, &hp,
+                        &traj, &inner, &mut data_buffer, &infer_device, &mut writer, step, &hp,
                     );
                     let step_before = step;
                     train_steps_on_thread(
-                        &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
+                        &mut inner, &mut data_buffer, &train_device, &mut writer, &mut step,
                         hp.death_sgd_steps, &mut stats, &hp,
                     );
                     steps_since_log += step - step_before;
@@ -718,15 +820,20 @@ pub fn spawn_training_thread(
             // Steady-state: keep training as long as buffer is warm.
             let step_before = step;
             train_steps_on_thread(
-                &mut inner, &mut data_buffer, &device, &mut writer, &mut step,
+                &mut inner, &mut data_buffer, &train_device, &mut writer, &mut step,
                 hp.frame_sgd_steps, &mut stats, &hp,
             );
             steps_since_log += step - step_before;
 
-            // Push fresh inference weights and bump the generation counter so the
-            // game thread knows to clone the updated model on its next frame.
-            let updated = inner.policy_net.as_ref().unwrap().valid();
-            *inference_policy.lock().unwrap() = updated;
+            // Push fresh inference weights via byte serialization (backend-agnostic).
+            let bytes = net_to_bytes(inner.policy_net.as_ref().unwrap().valid());
+            {
+                let mut lock = inference_policy.lock().unwrap();
+                match &mut *lock {
+                    InferenceNet::Gpu(net) => *net = net_from_bytes_gpu(bytes, hp.net_hidden_dim),
+                    InferenceNet::Cpu(net) => *net = net_from_bytes_cpu(bytes, hp.net_hidden_dim),
+                }
+            }
             net_generation.fetch_add(1, Ordering::Relaxed);
 
             // Throughput logging every 60 seconds.
@@ -761,7 +868,7 @@ pub fn record_trajectories(
     rl: Res<RLResource>,
     hp: Res<HyperParams>,
     config: Res<SimConfig>,
-    mut local: Local<(usize, Option<RLNet<AiBackend>>)>,
+    mut local: Local<(usize, Option<InferenceNet>)>,
     mut param_set: ParamSet<(
         Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups, &EnemyFireCooldown), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
@@ -776,7 +883,7 @@ pub fn record_trajectories(
     // Only clone the inference net when the training thread has pushed new weights.
     let current_gen = rl.net_generation.load(Ordering::Relaxed);
     if local.1.is_none() || local.0 != current_gen {
-        local.1 = Some(rl.inference_policy.lock().unwrap().clone());
+        local.1 = Some(rl.inference_policy.lock().unwrap().deep_clone());
         local.0 = current_gen;
     }
     let inference_net = local.1.as_ref().unwrap();
@@ -859,12 +966,7 @@ pub fn record_trajectories(
     let batch_flat: Vec<f32> = ship_data.iter()
         .flat_map(|(_, _, fs)| fs.iter().cloned())
         .collect();
-    let input = Tensor::<AiBackend, 3>::from_data(
-        TensorData::new(batch_flat, [n, hp.net_num_objects, NET_INPUT_DIM]),
-        &rl.device,
-    );
-    let all_logits: Vec<f32> = inference_net.forward(input)
-        .into_data().into_vec().expect("logit extraction failed");
+    let all_logits: Vec<f32> = inference_net.run_inference(batch_flat, n, hp.net_num_objects);
 
     // Pass 2: sample actions and push to each ship's trajectory (mutable p0).
     let mut p0 = param_set.p0();

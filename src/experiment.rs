@@ -3,6 +3,8 @@ use std::fs;
 use std::path::Path;
 use bincode;
 
+use burn::tensor::backend::{AutodiffBackend, Backend};
+
 use crate::config::HyperParams;
 use crate::rl::{RLInner, StateActionReward};
 
@@ -28,7 +30,11 @@ pub struct RunSetup {
 ///
 /// In both cases the resolved `HyperParams` are written to `{run_dir}/hparams.yaml`
 /// so the configuration is always archived alongside the weights.
-pub fn setup_run(fresh: bool, inner: &mut RLInner, hp: &HyperParams) -> RunSetup {
+pub fn setup_run<B>(fresh: bool, inner: &mut RLInner<B>, hp: &HyperParams) -> RunSetup
+where
+    B: AutodiffBackend,
+    <B as Backend>::Device: Default,
+{
     fs::create_dir_all(EXPERIMENTS_DIR).ok();
     let highest_id = find_highest_run_id();
 
@@ -93,7 +99,11 @@ fn find_highest_run_id() -> Option<u32> {
 /// Try to resume a run from `dir`.  Returns `None` if any required file is
 /// missing, unparseable, or the nets fail to load.  The check is all-or-nothing:
 /// `inner` is only mutated when all components load successfully.
-fn try_resume(dir: &str, inner: &mut RLInner, net_hidden_dim: usize) -> Option<RunSetup> {
+fn try_resume<B>(dir: &str, inner: &mut RLInner<B>, net_hidden_dim: usize) -> Option<RunSetup>
+where
+    B: AutodiffBackend,
+    <B as Backend>::Device: Default,
+{
     let traj_path = format!("{dir}/trajectory_data.bin");
     let step_path = format!("{dir}/step.txt");
 

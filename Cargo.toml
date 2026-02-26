@@ -12,7 +12,7 @@ serde-pickle = "1.1"
 clap = { version = "4", features = ["derive"] }
 serde_yaml = "0.9"
 ordered-float = "5.0"
-burn = { version = "0.20", default-features = false, features = ["wgpu", "std", "train", "autodiff"] }
+burn = { version = "0.20", default-features = false, features = ["wgpu", "ndarray", "std", "train", "autodiff"] }
 tensorboard-rs = "0.5"   # or "tfrecord"
 
 [profile.dev]

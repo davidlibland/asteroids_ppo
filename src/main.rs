@@ -14,16 +14,19 @@ mod ui;
 mod utils;
 
 use bevy::prelude::*;
-use burn::tensor::backend::Backend;
+use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::module::AutodiffModule;
 use burn::optim::AdamConfig;
 use clap::Parser;
 use std::sync::atomic::AtomicUsize;
 
-use config::{Cli, load_config};
+use config::{Cli, DeviceChoice, load_config};
 use constants::*;
 use components::*;
-use rl::{AiBackend, RLInner, RLNet, RLOptim, RLResource, TrainBackend};
+use rl::{
+    CpuTrainBackend, GpuTrainBackend,
+    InferenceNet, RLInner, RLNet, RLResource,
+};
 
 fn main() {
     let cli = Cli::parse();
@@ -33,26 +36,81 @@ fn main() {
     let fresh    = cli.fresh;
     let n_ships: u32 = cli.ships.unwrap_or(if headless { 32 } else { INITIAL_ENEMY_SHIPS });
 
-    let device: <AiBackend as Backend>::Device = Default::default();
-    let policy_net = RLNet::<TrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
-    let value_net  = RLNet::<TrainBackend>::new(&device, hp.net_hidden_dim, 1);
-    let policy_optimizer: RLOptim = AdamConfig::new().init();
-    let value_optimizer:  RLOptim = AdamConfig::new().init();
+    match (hp.train_device, hp.infer_device) {
+        (DeviceChoice::Gpu, DeviceChoice::Gpu) => {
+            let device: <GpuTrainBackend as Backend>::Device = Default::default();
+            let policy_net = RLNet::<GpuTrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
+            let value_net  = RLNet::<GpuTrainBackend>::new(&device, hp.net_hidden_dim, 1);
+            let inner: RLInner<GpuTrainBackend> = RLInner {
+                policy_net: Some(policy_net),
+                value_net:  Some(value_net),
+                policy_optim: AdamConfig::new().init(),
+                value_optim:  AdamConfig::new().init(),
+            };
+            let infer_net = InferenceNet::Gpu(inner.policy_net.as_ref().unwrap().valid());
+            launch_app(inner, infer_net, headless, fresh, n_ships, hp);
+        }
+        (DeviceChoice::Gpu, DeviceChoice::Cpu) => {
+            let device: <GpuTrainBackend as Backend>::Device = Default::default();
+            let policy_net = RLNet::<GpuTrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
+            let value_net  = RLNet::<GpuTrainBackend>::new(&device, hp.net_hidden_dim, 1);
+            let inner: RLInner<GpuTrainBackend> = RLInner {
+                policy_net: Some(policy_net),
+                value_net:  Some(value_net),
+                policy_optim: AdamConfig::new().init(),
+                value_optim:  AdamConfig::new().init(),
+            };
+            let bytes = rl::net_to_bytes(inner.policy_net.as_ref().unwrap().valid());
+            let infer_net = InferenceNet::Cpu(rl::net_from_bytes_cpu(bytes, hp.net_hidden_dim));
+            launch_app(inner, infer_net, headless, fresh, n_ships, hp);
+        }
+        (DeviceChoice::Cpu, DeviceChoice::Gpu) => {
+            let device: <CpuTrainBackend as Backend>::Device = Default::default();
+            let policy_net = RLNet::<CpuTrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
+            let value_net  = RLNet::<CpuTrainBackend>::new(&device, hp.net_hidden_dim, 1);
+            let inner: RLInner<CpuTrainBackend> = RLInner {
+                policy_net: Some(policy_net),
+                value_net:  Some(value_net),
+                policy_optim: AdamConfig::new().init(),
+                value_optim:  AdamConfig::new().init(),
+            };
+            let bytes = rl::net_to_bytes(inner.policy_net.as_ref().unwrap().valid());
+            let infer_net = InferenceNet::Gpu(rl::net_from_bytes_gpu(bytes, hp.net_hidden_dim));
+            launch_app(inner, infer_net, headless, fresh, n_ships, hp);
+        }
+        (DeviceChoice::Cpu, DeviceChoice::Cpu) => {
+            let device: <CpuTrainBackend as Backend>::Device = Default::default();
+            let policy_net = RLNet::<CpuTrainBackend>::new(&device, hp.net_hidden_dim, POLICY_OUTPUT_DIM);
+            let value_net  = RLNet::<CpuTrainBackend>::new(&device, hp.net_hidden_dim, 1);
+            let inner: RLInner<CpuTrainBackend> = RLInner {
+                policy_net: Some(policy_net),
+                value_net:  Some(value_net),
+                policy_optim: AdamConfig::new().init(),
+                value_optim:  AdamConfig::new().init(),
+            };
+            let infer_net = InferenceNet::Cpu(inner.policy_net.as_ref().unwrap().valid());
+            launch_app(inner, infer_net, headless, fresh, n_ships, hp);
+        }
+    }
+}
 
-    let mut inner = RLInner {
-        policy_net: Some(policy_net),
-        value_net:  Some(value_net),
-        policy_optim: policy_optimizer,
-        value_optim:  value_optimizer,
-    };
-
+fn launch_app<B>(
+    mut inner: RLInner<B>,
+    initial_infer_net: InferenceNet,
+    headless: bool,
+    fresh: bool,
+    n_ships: u32,
+    hp: config::HyperParams,
+) where
+    B: AutodiffBackend + Send + 'static,
+    <B as Backend>::Device: Default + Send + Sync,
+    B::InnerBackend: Backend + Send + Sync + 'static,
+    <B::InnerBackend as Backend>::Device: Default + Send + Sync,
+{
     let setup = experiment::setup_run(fresh, &mut inner, &hp);
 
-    let initial_inference = inner.policy_net.as_ref().unwrap().valid();
-    let inference_policy: std::sync::Arc<std::sync::Mutex<RLNet<AiBackend>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(initial_inference));
+    let inference_policy = std::sync::Arc::new(std::sync::Mutex::new(initial_infer_net));
     let net_generation = std::sync::Arc::new(AtomicUsize::new(0));
-
     let (traj_tx, traj_rx) = std::sync::mpsc::sync_channel::<rl::Trajectory>(64);
 
     rl::spawn_training_thread(
@@ -70,7 +128,6 @@ fn main() {
         inference_policy,
         net_generation,
         traj_tx,
-        device,
     };
 
     let r = n_ships as f32 / INITIAL_ENEMY_SHIPS as f32;
