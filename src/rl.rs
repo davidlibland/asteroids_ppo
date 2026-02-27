@@ -739,7 +739,9 @@ fn train_steps_on_thread<B>(
                     writer.add_scalar("train/frac_no_grad", frac_no_grad as f32, *step);
 
                     // KL divergence between old and new policy (for diagnostics, not used in the loss).
-                    let kl_divergence = -log_prob_diff.mean().into_scalar().to_f32();
+                    // Note that the expected value of ratio - 1 is zero, so this equals -log_prob_diff in expectation.
+                    // However, this estimator is lower variance. See http://joschu.net/blog/kl-approx.html
+                    let kl_divergence = ((ratio.clone() - 1.0) - log_prob_diff).mean().into_scalar().to_f32();
                     writer.add_scalar("train/kl_divergence", kl_divergence, *step);
                 }
 
