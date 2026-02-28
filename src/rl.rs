@@ -22,7 +22,7 @@ use std::fs;
 
 use crate::config::HyperParams;
 use crate::constants::*;
-use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, PlayerShip, SimConfig, Velocity, POWERUP_BIT_RAPID_FIRE};
+use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, Gold, PlayerShip, Powerup, SimConfig, Velocity, POWERUP_BIT_RAPID_FIRE};
 
 // --- Trajectory Types ---
 
@@ -85,6 +85,12 @@ pub struct Trajectory {
     /// it.  Stored at action-selection time so PPO ratios are always correct,
     /// even when the training network has advanced further.
     pub old_log_probs: Vec<f32>,
+    /// Shaped / proxy rewards.  proxy_rewards[t] is computed at the *next* NN
+    /// query (when state s_{t+1} is observed) so it correctly reflects the
+    /// outcome of action t without violating causality.  The last entry stays 0
+    /// until filled in, or is left as 0 if the ship dies before the next query.
+    pub proxy_rewards: Vec<f32>,
+    pub penalized_death: bool,
 }
 
 #[allow(dead_code)]
@@ -104,6 +110,8 @@ impl Trajectory {
             actions: Vec::new(),
             rewards: Vec::new(),
             old_log_probs: Vec::new(),
+            proxy_rewards: Vec::new(),
+            penalized_death: false,
         }
     }
 }
@@ -430,6 +438,7 @@ pub fn validate_trajectory(traj: &Trajectory, rl: &RLResource) {
     let na = traj.actions.len();
     let nr = traj.rewards.len();
     let nlp = traj.old_log_probs.len();
+    let nproxy = traj.proxy_rewards.len();
     assert_eq!(
         ns, na,
         "Trajectory invariant violated on death: states.len()={ns} != actions.len()={na}"
@@ -442,6 +451,11 @@ pub fn validate_trajectory(traj: &Trajectory, rl: &RLResource) {
         ns, nlp,
         "Trajectory invariant violated on death: states.len()={ns} != old_log_probs.len()={nlp}"
     );
+    assert_eq!(
+        ns, nproxy,
+        "Trajectory invariant violated on death: states.len()={ns} != proxy_rewards.len()={nproxy}"
+    );
+    // println!("New trajectory of len {ns}");
 
     // Non-blocking: if the training thread is busy and the channel is full,
     // this trajectory is dropped rather than stalling the game thread.
@@ -519,7 +533,9 @@ fn process_trajectory_on_thread<B>(
 ) where
     B: AutodiffBackend,
 {
+    let death_penalty = if traj.penalized_death { hp.death_penalty } else { 0 } as f32; 
     let t = traj.states.len();
+    // println!("Received new trajectory of length {}", traj.states.len());
     if t == 0 { return; }
 
     let flat_states: Vec<Vec<f32>> = traj.states.iter()
@@ -544,7 +560,8 @@ fn process_trajectory_on_thread<B>(
     let mut advantages = vec![0.0f32; t];
     let mut value_targets = vec![0.0f32; t];
     for i in (0..t).rev() {
-        let r = traj.rewards[i] as f32 + if i == t - 1 { hp.death_penalty as f32 } else { 0.0 };
+        let r = traj.rewards[i] as f32 + traj.proxy_rewards[i]
+            + if i == t - 1 { death_penalty } else { 0.0 };
         let v_next = if i + 1 < t { values[i + 1] } else { 0.0 };
         let delta = r + hp.discount_factor * v_next - values[i];
         gae = delta + hp.discount_factor * hp.gae_lambda * gae;
@@ -579,11 +596,13 @@ fn process_trajectory_on_thread<B>(
     }
 
     let score_return: f32 = traj.rewards.iter().sum::<i32>() as f32;
-    let total_return: f32 = score_return.clone() + hp.death_penalty as f32;
+    let proxy_return: f32 = traj.proxy_rewards.iter().sum();
+    let total_return: f32 = score_return.clone() + death_penalty;
     let traj_length = traj.states.len() as f32;
     writer.add_scalar("reward/total", total_return, step);
     writer.add_scalar("reward/score_pf", score_return.clone()/(1.0 + traj_length.clone()), step);
     writer.add_scalar("reward/score", score_return, step);
+    writer.add_scalar("reward/proxy", proxy_return, step);
     writer.add_scalar("reward/trajectory_length", traj_length, step);
     // Compute the explained variance:
     if hp.use_value_net {
@@ -823,21 +842,23 @@ where
         writer.add_scalar("hparams/use_ppo_clip",         hp.use_ppo_clip  as u8 as f32,  0);
         writer.add_scalar("hparams/value_lr",             hp.value_lr as f32,             0);
         writer.add_scalar("hparams/value_sgd_multiplier", hp.value_sgd_multiplier as f32, 0);
-        writer.add_scalar("hparams/huber_delta",          hp.huber_delta,                 0);
+        writer.add_scalar("hparams/huber_delta",             hp.huber_delta,                  0);
+        writer.add_scalar("hparams/nn_query_time_ms",        hp.nn_query_time_ms as f32,      0);
+        writer.add_scalar("hparams/pickup_proximity_scale",   hp.pickup_proximity_scale,      0);
+        writer.add_scalar("hparams/asteroid_collision_scale", hp.asteroid_collision_scale,   0);
+        writer.add_scalar("hparams/aim_alignment_scale",      hp.aim_alignment_scale,         0);
+        writer.add_scalar("hparams/vel_toward_pickup_scale",  hp.vel_toward_pickup_scale,     0);
+        writer.add_scalar("hparams/asteroid_proximity_scale", hp.asteroid_proximity_scale,    0);
 
         loop {
+            let mut got_traj = false;
             match traj_rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(traj) => {
                     samples_since_log += traj.states.len();
                     process_trajectory_on_thread(
                         &traj, &inner, &mut data_buffer, &infer_device, &mut writer, step, &hp,
                     );
-                    let step_before = step;
-                    train_steps_on_thread(
-                        &mut inner, &mut data_buffer, &train_device, &mut writer, &mut step,
-                        hp.death_sgd_steps, &mut stats, &hp,
-                    );
-                    steps_since_log += step - step_before;
+                    got_traj = true;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     // Game has exited — save everything and shut down.
@@ -845,6 +866,25 @@ where
                     break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            // Drain all remaining queued trajectories before SGD so we don't
+            // drop data while the training thread is busy with gradient steps.
+            while let Ok(traj) = traj_rx.try_recv() {
+                samples_since_log += traj.states.len();
+                process_trajectory_on_thread(
+                    &traj, &inner, &mut data_buffer, &infer_device, &mut writer, step, &hp,
+                );
+                got_traj = true;
+            }
+
+            if got_traj {
+                let step_before = step;
+                train_steps_on_thread(
+                    &mut inner, &mut data_buffer, &train_device, &mut writer, &mut step,
+                    hp.death_sgd_steps, &mut stats, &hp,
+                );
+                steps_since_log += step - step_before;
             }
 
             // Steady-state: keep training as long as buffer is warm.
@@ -874,7 +914,7 @@ where
                 let gps = steps_since_log as f32 / secs;
                 writer.add_scalar("throughput/samples_per_sec", sps, step);
                 writer.add_scalar("throughput/sgd_steps_per_sec", gps, step);
-                println!("[rl] step={step}  {sps:.1} samples/s  {gps:.1} sgd/s");
+                println!("[rl] step={step}  {sps:.01} samples/s  {gps:.01} sgd/s");
                 samples_since_log = 0;
                 steps_since_log = 0;
                 last_throughput_log = Instant::now();
@@ -898,14 +938,27 @@ pub fn record_trajectories(
     rl: Res<RLResource>,
     hp: Res<HyperParams>,
     config: Res<SimConfig>,
-    mut local: Local<(usize, Option<InferenceNet>)>,
+    mut local: Local<(usize, Option<InferenceNet>, Option<Instant>)>,
     mut param_set: ParamSet<(
         Query<(Entity, &Transform, &Velocity, &mut Trajectory, &ActivePowerups, &EnemyFireCooldown), With<EnemyShip>>,
         Query<(Entity, &Transform, &Velocity), With<EnemyShip>>,
     )>,
     player_query: Query<(&Transform, &Velocity), With<PlayerShip>>,
-    asteroid_query: Query<(&Transform, &Velocity), With<Asteroid>>,
+    asteroid_query: Query<(&Transform, &Velocity, &Asteroid)>,
+    gold_query: Query<&Transform, With<Gold>>,
+    powerup_query: Query<&Transform, With<Powerup>>,
 ) {
+    // Throttle: only query the NN (and push SAR triples) once per nn_query_time_ms.
+    // Between queries, enemy_ai_control already repeats the last action via traj.actions.last().
+    let query_interval = Duration::from_millis(hp.nn_query_time_ms);
+    let now = Instant::now();
+    if let Some(last) = local.2 {
+        if now.duration_since(last) < query_interval {
+            return;
+        }
+    }
+    local.2 = Some(now);
+
     let mut rng = rand::thread_rng();
     let world_w = config.world_w;
     let world_h = config.world_h;
@@ -929,13 +982,17 @@ pub fn record_trajectories(
         .ok()
         .map(|(tf, vel)| (tf.translation.truncate(), vel.0));
 
-    let asteroids: Vec<(Vec2, Vec2)> = asteroid_query
+    let asteroids: Vec<(Vec2, Vec2, f32)> = asteroid_query
         .iter()
-        .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
+        .map(|(tf, vel, ast)| (tf.translation.truncate(), vel.0, ast.radius))
         .collect();
 
-    // Pass 1: build a ShipState and flat_state for every enemy ship.
-    let mut ship_data: Vec<(Entity, ShipState, Vec<f32>)> = Vec::new();
+    let pickups: Vec<Vec2> = gold_query.iter().chain(powerup_query.iter())
+        .map(|tf| tf.translation.truncate())
+        .collect();
+
+    // Pass 1: build a ShipState, flat_state, and proxy_reward for every enemy ship.
+    let mut ship_data: Vec<(Entity, ShipState, Vec<f32>, f32)> = Vec::new();
     for (entity, tf, vel_comp, _traj, ship_powerups, fire_cooldown) in param_set.p0().iter() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
@@ -968,7 +1025,7 @@ pub fn record_trajectories(
         if let Some((ppos, pvel)) = player {
             objects.push(SpaceObject { pos: relative_pos(ppos), vel: rotate_r(pvel), kind: SpaceObjectKind::Ship });
         }
-        for &(apos, avel) in &asteroids {
+        for &(apos, avel, _) in &asteroids {
             objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Asteroid });
         }
 
@@ -985,7 +1042,92 @@ pub fn record_trajectories(
             objects: closest_objects,
         };
         let flat_state = state_to_flat_vector(&state, hp.net_num_objects);
-        ship_data.push((entity, state, flat_state));
+
+        // --- Proxy reward: computed from the CURRENT state s_t, assigned
+        // retroactively to the PREVIOUS SAR entry (action t-1) in Pass 2.
+        // This satisfies causality: proxy_rewards[t-1] = f(s_t), i.e. it
+        // reflects the outcome of the action that led us here.
+        let mut proxy_reward = 0.0f32;
+
+        // 1. Pickup proximity: reward proportional to 1/distance for every
+        //    gold coin and powerup currently on the map.
+        if hp.pickup_proximity_scale != 0.0 {
+            for &pickup_pos in &pickups {
+                let dist = relative_pos(pickup_pos).length();
+                if dist > 1.0 {
+                    proxy_reward += hp.pickup_proximity_scale / dist;
+                }
+            }
+        }
+
+        // 2. Asteroid-collision penalty: for each asteroid whose extrapolated
+        //    trajectory intersects the ship, subtract scale / time_to_collision.
+        //    All geometry is in the ship-local rotated frame.
+        if hp.asteroid_collision_scale != 0.0 {
+            let ship_vel_r = rotate_r(ship_vel);
+            for &(apos, avel, aradius) in &asteroids {
+                let rel_pos_a = relative_pos(apos);
+                let rel_vel_a = rotate_r(avel) - ship_vel_r;
+                let dist_sq = rel_pos_a.length_squared();
+                if dist_sq < 1e-6 { continue; }
+                // dot < 0  ⟹  asteroid is closing on the ship
+                let dot = rel_pos_a.dot(rel_vel_a);
+                if dot >= 0.0 { continue; }
+                // time = distance / speed_towards = dist² / (-dot)
+                let time_to_hit = dist_sq / (-dot);
+                let future_pos = rel_pos_a + rel_vel_a * time_to_hit;
+                if future_pos.length() < aradius + ENEMY_SHIP_RADIUS {
+                    proxy_reward -= hp.asteroid_collision_scale / time_to_hit;
+                }
+            }
+        }
+
+        // 3. Aim alignment: reward for facing the nearest asteroid or enemy ship.
+        //    In the rotated frame the ship always points along +X, so cos(angle to
+        //    object) = rel_pos.x / dist.  Only count objects in the forward hemisphere.
+        if hp.aim_alignment_scale != 0.0 {
+            let nearest_target = objects.iter()
+                .filter(|o| matches!(o.kind, SpaceObjectKind::Asteroid | SpaceObjectKind::Ship))
+                .min_by_key(|o| ordered_float::OrderedFloat(o.pos.length_squared()));
+            if let Some(t) = nearest_target {
+                let dist = t.pos.length();
+                if dist > 1.0 {
+                    let cos_angle = (t.pos.x / dist).max(0.0);
+                    proxy_reward += hp.aim_alignment_scale * cos_angle;
+                }
+            }
+        }
+
+        // 4. Velocity toward nearest pickup: reward the component of ship velocity
+        //    pointing at the closest gold coin or powerup.
+        if hp.vel_toward_pickup_scale != 0.0 && !pickups.is_empty() {
+            let nearest_pickup = pickups.iter()
+                .min_by_key(|&&p| ordered_float::OrderedFloat(relative_pos(p).length_squared()))
+                .copied();
+            if let Some(pickup_pos) = nearest_pickup {
+                let pickup_rel = relative_pos(pickup_pos);
+                let dist = pickup_rel.length();
+                if dist > 1.0 {
+                    let ship_vel_r = rotate_r(ship_vel);
+                    let vel_component = ship_vel_r.dot(pickup_rel / dist);
+                    proxy_reward += hp.vel_toward_pickup_scale
+                        * (vel_component / SHIP_MAX_SPEED).max(0.0);
+                }
+            }
+        }
+
+        // 5. Safety distance: soft penalty proportional to -1/distance to the
+        //    nearest asteroid, regardless of heading or trajectory.
+        if hp.asteroid_proximity_scale != 0.0 && !asteroids.is_empty() {
+            let nearest_dist = asteroids.iter()
+                .map(|&(apos, _, _)| relative_pos(apos).length())
+                .fold(f32::INFINITY, f32::min);
+            if nearest_dist > 1.0 {
+                proxy_reward -= hp.asteroid_proximity_scale / nearest_dist;
+            }
+        }
+
+        ship_data.push((entity, state, flat_state, proxy_reward));
     }
     // p0 borrow is dropped here; it can be re-acquired mutably below.
 
@@ -994,13 +1136,15 @@ pub fn record_trajectories(
     // Single batched forward pass: [N, net_num_objects, NET_INPUT_DIM] → [N, POLICY_OUTPUT_DIM].
     let n = ship_data.len();
     let batch_flat: Vec<f32> = ship_data.iter()
-        .flat_map(|(_, _, fs)| fs.iter().cloned())
+        .flat_map(|(_, _, fs, _)| fs.iter().cloned())
         .collect();
     let all_logits: Vec<f32> = inference_net.run_inference(batch_flat, n, hp.net_num_objects);
 
     // Pass 2: sample actions and push to each ship's trajectory (mutable p0).
+    // The proxy_reward computed above is assigned retroactively to the *last*
+    // existing entry (action t-1), then a fresh 0.0 is pushed for action t.
     let mut p0 = param_set.p0();
-    for (i, (entity, state, _)) in ship_data.into_iter().enumerate() {
+    for (i, (entity, state, _, proxy_reward)) in ship_data.into_iter().enumerate() {
         let logits = &all_logits[i * POLICY_OUTPUT_DIM..(i + 1) * POLICY_OUTPUT_DIM];
 
         let turn_idx   = softmax_sample(&logits[0..3], &mut rng);
@@ -1021,10 +1165,15 @@ pub fn record_trajectories(
         };
 
         if let Ok((_, _, _, mut traj, _, _)) = p0.get_mut(entity) {
+            // Retroactively fill in the proxy reward for the previous action.
+            if let Some(last) = traj.proxy_rewards.last_mut() {
+                *last = proxy_reward;
+            }
             traj.states.push(state);
             traj.actions.push(action);
             traj.rewards.push(0);
             traj.old_log_probs.push(old_log_prob);
+            traj.proxy_rewards.push(0.0);
         }
     }
 }

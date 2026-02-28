@@ -28,15 +28,15 @@ max_trajectory_length: 15000
 
 # --- SGD schedule ---
 # Gradient steps taken after each trajectory is received (death event).
-death_sgd_steps: 64
+death_sgd_steps: 0
 # Gradient steps taken every frame in steady-state (buffer-warm).
-frame_sgd_steps: 8
+frame_sgd_steps: 0 # 8
 learning_rate: 0.0003
 # Separate (typically higher) learning rate for the value network.
 value_lr: 0.001
 # Number of value gradient steps taken per policy gradient step.
-value_sgd_multiplier: 3
-batch_size: 1024
+value_sgd_multiplier: 5
+batch_size: 2048
 
 # --- Value loss ---
 # Huber loss delta: quadratic for errors < delta, linear beyond.
@@ -46,6 +46,23 @@ huber_delta: 10.0
 # --- Algorithm flags ---
 use_value_net: true
 use_ppo_clip: true
+
+# --- Proxy rewards ---
+# Scale for pickup-proximity shaping reward (sum of 1/distance to each gold/powerup).
+pickup_proximity_scale: 20.0
+# Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
+asteroid_collision_scale: 1.0
+# Scale for aim-alignment reward: cos(angle to nearest asteroid/enemy ship).
+aim_alignment_scale: 0.5
+# Scale for velocity-toward-nearest-pickup reward (dot of ship vel with pickup direction).
+vel_toward_pickup_scale: 0.2
+# Scale for safety-distance penalty: -1/distance to nearest asteroid.
+asteroid_proximity_scale: 5.0
+
+# --- Inference throttling ---
+# Minimum milliseconds between neural-network queries per ship.
+# Between queries the last action is simply repeated.
+nn_query_time_ms: 500
 
 # Device selection
 infer_device: cpu

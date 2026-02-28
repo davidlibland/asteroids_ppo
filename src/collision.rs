@@ -218,8 +218,9 @@ pub fn laser_enemy_ship_collision(
                 // Read enemy score before despawn for gold drops.
                 let enemy_score_val = traj_query.get(enemy_entity)
                     .map(|(es, _)| es.0).unwrap_or(0);
-                if let Ok((_, trajectory)) = traj_query.get(enemy_entity) {
-                    validate_trajectory(trajectory, &rl_resource);
+                if let Ok((_, mut trajectory)) = traj_query.get_mut(enemy_entity) {
+                    trajectory.penalized_death = false;
+                    validate_trajectory(&trajectory, &rl_resource);
                 }
                 commands.entity(enemy_entity).despawn();
                 spawn_gold_drops(&mut commands, &mut meshes, &mut materials, epos, enemy_score_val);
@@ -303,9 +304,9 @@ pub fn ship_asteroid_collision(
     mut respawn_timer: ResMut<RespawnTimer>,
     rl_resource: Res<RLResource>,
     grid: Res<SpatialGrid>,
-    ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&Trajectory>, Option<&EnemyScore>), (With<Ship>, Without<NeedsShipMesh>)>,
+    mut ship_query: Query<(Entity, &Transform, Option<&PlayerShip>, Option<&mut Trajectory>, Option<&EnemyScore>), (With<Ship>, Without<NeedsShipMesh>)>,
 ) {
-    for (entity, ship_tf, player_ship, traj, enemy_score) in &ship_query {
+    for (entity, ship_tf, player_ship, traj, enemy_score) in ship_query.iter_mut() {
         if player_ship.is_some() && *state.get() != GameState::Playing { continue; }
         let spos = ship_tf.translation.truncate();
         for entry in grid.nearby_asteroids(spos) {
@@ -325,8 +326,9 @@ pub fn ship_asteroid_collision(
                 } else {
                     let ship_score = enemy_score.map(|es| es.0).unwrap_or(0);
                     spawn_gold_drops(&mut commands, &mut meshes, &mut materials, spos, ship_score);
-                    if let Some(traj) = traj {
-                        validate_trajectory(traj, &rl_resource);
+                    if let Some(mut traj) = traj {
+                        traj.penalized_death = true;
+                        validate_trajectory(&traj, &rl_resource);
                     }
                     commands.entity(entity).despawn();
                     break;

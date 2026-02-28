@@ -58,6 +58,28 @@ pub struct HyperParams {
     pub use_value_net: bool,
     pub use_ppo_clip: bool,
 
+    // --- Proxy rewards ---
+    /// Scale factor for the pickup-proximity shaping reward (1/distance per pickup).
+    /// Applied retroactively to the action that led to the observed state.
+    pub pickup_proximity_scale: f32,
+    /// Scale factor for the asteroid-collision penalty (-1/time_to_collision).
+    /// Applied retroactively to the action that led to the observed state.
+    pub asteroid_collision_scale: f32,
+    /// Scale factor for aim-alignment reward: cos(angle to nearest asteroid/enemy).
+    /// Encourages facing targets.
+    pub aim_alignment_scale: f32,
+    /// Scale factor for velocity-toward-nearest-pickup reward.
+    /// Encourages actively moving toward gold/powerups.
+    pub vel_toward_pickup_scale: f32,
+    /// Scale factor for safety-distance penalty: -1/distance to nearest asteroid.
+    /// Penalises loitering close to any asteroid regardless of heading.
+    pub asteroid_proximity_scale: f32,
+
+    // --- Inference throttling ---
+    /// Minimum milliseconds between neural-network queries per ship.
+    /// Between queries the last action is simply repeated.
+    pub nn_query_time_ms: u64,
+
     // --- Device selection ---
     /// Backend used for policy inference on the game thread (gpu or cpu).
     #[serde(default)]
@@ -87,6 +109,12 @@ impl Default for HyperParams {
             huber_delta: 10.0,
             use_value_net: true,
             use_ppo_clip: true,
+            pickup_proximity_scale: 0.0,
+            asteroid_collision_scale: 0.0,
+            aim_alignment_scale: 0.0,
+            vel_toward_pickup_scale: 0.0,
+            asteroid_proximity_scale: 0.0,
+            nn_query_time_ms: 500,
             infer_device: DeviceChoice::Cpu,
             train_device: DeviceChoice::Gpu,
         }
@@ -134,6 +162,12 @@ pub struct Cli {
     #[arg(long)] pub use_ppo_clip: Option<bool>,
     #[arg(long, value_enum)] pub infer_device: Option<DeviceChoice>,
     #[arg(long, value_enum)] pub train_device: Option<DeviceChoice>,
+    #[arg(long)] pub pickup_proximity_scale: Option<f32>,
+    #[arg(long)] pub asteroid_collision_scale: Option<f32>,
+    #[arg(long)] pub aim_alignment_scale: Option<f32>,
+    #[arg(long)] pub vel_toward_pickup_scale: Option<f32>,
+    #[arg(long)] pub asteroid_proximity_scale: Option<f32>,
+    #[arg(long)] pub nn_query_time_ms: Option<u64>,
 }
 
 /// Load and merge hyperparameters:
@@ -187,6 +221,12 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     if let Some(v) = cli.use_ppo_clip          { hp.use_ppo_clip          = v; }
     if let Some(v) = cli.infer_device          { hp.infer_device          = v; }
     if let Some(v) = cli.train_device          { hp.train_device          = v; }
+    if let Some(v) = cli.pickup_proximity_scale   { hp.pickup_proximity_scale   = v; }
+    if let Some(v) = cli.asteroid_collision_scale { hp.asteroid_collision_scale = v; }
+    if let Some(v) = cli.aim_alignment_scale      { hp.aim_alignment_scale      = v; }
+    if let Some(v) = cli.vel_toward_pickup_scale  { hp.vel_toward_pickup_scale  = v; }
+    if let Some(v) = cli.asteroid_proximity_scale { hp.asteroid_proximity_scale = v; }
+    if let Some(v) = cli.nn_query_time_ms         { hp.nn_query_time_ms         = v; }
 
     hp
 }
