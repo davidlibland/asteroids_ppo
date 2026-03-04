@@ -81,6 +81,12 @@ fn save_hparams(hp: &HyperParams, dir: &str) {
 
 // --- Internals ---
 
+/// Returns the path to the latest run directory, or `None` if no runs exist.
+pub fn find_latest_run_dir() -> Option<String> {
+    let id = find_highest_run_id()?;
+    Some(format!("{EXPERIMENTS_DIR}/run_{id}"))
+}
+
 fn find_highest_run_id() -> Option<u32> {
     let entries = fs::read_dir(EXPERIMENTS_DIR).ok()?;
     let mut max_id: Option<u32> = None;

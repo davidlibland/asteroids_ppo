@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use bevy::prelude::Resource;
+use std::fmt;
 
 /// Which compute device to use for inference or training.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -10,6 +11,15 @@ pub enum DeviceChoice {
     #[default]
     Gpu,
     Cpu,
+}
+impl fmt::Display for DeviceChoice {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // Use write! to format the data into the Formatter
+        match self {
+            DeviceChoice::Gpu => write!(f, "GPU"),
+            DeviceChoice::Cpu => write!(f, "CPU"),
+        }
+    }
 }
 
 /// All tuneable hyperparameters for the RL training run.
@@ -64,6 +74,9 @@ pub struct HyperParams {
     pub pickup_proximity_scale: f32,
     /// Scale factor for the asteroid-collision penalty (-1/time_to_collision).
     /// Applied retroactively to the action that led to the observed state.
+    pub laser_collision_scale: f32,
+    /// Scale factor for the asteroid-collision penalty (-1/time_to_collision).
+    /// Applied retroactively to the action that led to the observed state.
     pub asteroid_collision_scale: f32,
     /// Scale factor for aim-alignment reward: cos(angle to nearest asteroid/enemy).
     /// Encourages facing targets.
@@ -74,6 +87,11 @@ pub struct HyperParams {
     /// Scale factor for safety-distance penalty: -1/distance to nearest asteroid.
     /// Penalises loitering close to any asteroid regardless of heading.
     pub asteroid_proximity_scale: f32,
+
+    // --- Regularisation ---
+    /// L2 weight-decay applied to all network parameters via AdamW-style decay.
+    /// Replaces dropout as the primary regulariser.  Typical range: 1e-5 – 1e-3.
+    pub weight_decay: f64,
 
     // --- Inference throttling ---
     /// Minimum milliseconds between neural-network queries per ship.
@@ -89,11 +107,68 @@ pub struct HyperParams {
     pub train_device: DeviceChoice,
 }
 
+impl fmt::Display for HyperParams {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        writeln!(f, "=== HyperParams ===")?;
+
+        writeln!(f, "\n  [Network Architecture]")?;
+        writeln!(f, "    net_hidden_dim:        {}", self.net_hidden_dim)?;
+        writeln!(f, "    net_num_objects:       {}", self.net_num_objects)?;
+
+        writeln!(f, "\n  [Returns / GAE]")?;
+        writeln!(f, "    gae_lambda:            {}", self.gae_lambda)?;
+        writeln!(f, "    discount_factor:       {}", self.discount_factor)?;
+
+        writeln!(f, "\n  [Losses]")?;
+        writeln!(f, "    entropy_coeff:         {}", self.entropy_coeff)?;
+        writeln!(f, "    ppo_epsilon:           {}", self.ppo_epsilon)?;
+
+        writeln!(f, "\n  [Rewards]")?;
+        writeln!(f, "    death_penalty:         {}", self.death_penalty)?;
+
+        writeln!(f, "\n  [Replay Buffer]")?;
+        writeln!(f, "    max_trajectory_length: {}", self.max_trajectory_length)?;
+
+        writeln!(f, "\n  [SGD Schedule]")?;
+        writeln!(f, "    frame_sgd_steps:       {}", self.frame_sgd_steps)?;
+        writeln!(f, "    death_sgd_steps:       {}", self.death_sgd_steps)?;
+        writeln!(f, "    learning_rate:         {}", self.learning_rate)?;
+        writeln!(f, "    value_lr:              {}", self.value_lr)?;
+        writeln!(f, "    value_sgd_multiplier:  {}", self.value_sgd_multiplier)?;
+        writeln!(f, "    batch_size:            {}", self.batch_size)?;
+
+        writeln!(f, "\n  [Value Loss]")?;
+        writeln!(f, "    huber_delta:           {}", self.huber_delta)?;
+
+        writeln!(f, "\n  [Algorithm Flags]")?;
+        writeln!(f, "    use_value_net:         {}", self.use_value_net)?;
+        writeln!(f, "    use_ppo_clip:          {}", self.use_ppo_clip)?;
+
+        writeln!(f, "\n  [Proxy Rewards]")?;
+        writeln!(f, "    pickup_proximity_scale:    {}", self.pickup_proximity_scale)?;
+        writeln!(f, "    laser_collision_scale:  {}", self.laser_collision_scale)?;
+        writeln!(f, "    asteroid_collision_scale:  {}", self.asteroid_collision_scale)?;
+        writeln!(f, "    aim_alignment_scale:       {}", self.aim_alignment_scale)?;
+        writeln!(f, "    vel_toward_pickup_scale:   {}", self.vel_toward_pickup_scale)?;
+        writeln!(f, "    asteroid_proximity_scale:  {}", self.asteroid_proximity_scale)?;
+
+        writeln!(f, "\n  [Regularisation]")?;
+        writeln!(f, "    weight_decay:          {}", self.weight_decay)?;
+
+        writeln!(f, "\n  [Inference Throttling]")?;
+        writeln!(f, "    nn_query_time_ms:      {}", self.nn_query_time_ms)?;
+
+        writeln!(f, "\n  [Device Selection]")?;
+        writeln!(f, "    infer_device:          {}", self.infer_device)?;
+        write!(f,   "    train_device:          {}", self.train_device)
+    }
+}
+
 impl Default for HyperParams {
     fn default() -> Self {
         Self {
             net_hidden_dim: 128,
-            net_num_objects: 4,
+            net_num_objects: 10,
             gae_lambda: 0.95,
             discount_factor: 0.99,
             entropy_coeff: 0.01,
@@ -110,10 +185,12 @@ impl Default for HyperParams {
             use_value_net: true,
             use_ppo_clip: true,
             pickup_proximity_scale: 0.0,
+            laser_collision_scale: 0.0,
             asteroid_collision_scale: 0.0,
             aim_alignment_scale: 0.0,
             vel_toward_pickup_scale: 0.0,
             asteroid_proximity_scale: 0.0,
+            weight_decay: 1e-4,
             nn_query_time_ms: 500,
             infer_device: DeviceChoice::Cpu,
             train_device: DeviceChoice::Gpu,
@@ -129,6 +206,12 @@ pub struct Cli {
     /// Run in headless mode (no window, no vsync).
     #[arg(long)]
     pub headless: bool,
+
+    /// Inference-only mode: load the latest saved model and watch it play.
+    /// Skips the training pipeline and trajectory recording entirely.
+    /// Always runs in windowed mode (incompatible with --headless).
+    #[arg(long)]
+    pub infer: bool,
 
     /// Start a brand-new experiment instead of resuming the latest run.
     #[arg(long)]
@@ -163,10 +246,12 @@ pub struct Cli {
     #[arg(long, value_enum)] pub infer_device: Option<DeviceChoice>,
     #[arg(long, value_enum)] pub train_device: Option<DeviceChoice>,
     #[arg(long)] pub pickup_proximity_scale: Option<f32>,
+    #[arg(long)] pub laser_collision_scale: Option<f32>,
     #[arg(long)] pub asteroid_collision_scale: Option<f32>,
     #[arg(long)] pub aim_alignment_scale: Option<f32>,
     #[arg(long)] pub vel_toward_pickup_scale: Option<f32>,
     #[arg(long)] pub asteroid_proximity_scale: Option<f32>,
+    #[arg(long)] pub weight_decay: Option<f64>,
     #[arg(long)] pub nn_query_time_ms: Option<u64>,
 }
 
@@ -222,10 +307,12 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     if let Some(v) = cli.infer_device          { hp.infer_device          = v; }
     if let Some(v) = cli.train_device          { hp.train_device          = v; }
     if let Some(v) = cli.pickup_proximity_scale   { hp.pickup_proximity_scale   = v; }
+    if let Some(v) = cli.laser_collision_scale { hp.laser_collision_scale = v; }
     if let Some(v) = cli.asteroid_collision_scale { hp.asteroid_collision_scale = v; }
     if let Some(v) = cli.aim_alignment_scale      { hp.aim_alignment_scale      = v; }
     if let Some(v) = cli.vel_toward_pickup_scale  { hp.vel_toward_pickup_scale  = v; }
     if let Some(v) = cli.asteroid_proximity_scale { hp.asteroid_proximity_scale = v; }
+    if let Some(v) = cli.weight_decay             { hp.weight_decay             = v; }
     if let Some(v) = cli.nn_query_time_ms         { hp.nn_query_time_ms         = v; }
 
     hp

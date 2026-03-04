@@ -6,17 +6,17 @@
 # --- Network architecture ---
 # Width of all hidden layers in the policy and value networks.
 # Changing this invalidates saved model weights.
-net_hidden_dim: 128
+net_hidden_dim: 64
 # Number of nearest objects fed to the network per step.
 # Changing this invalidates saved model weights.
-net_num_objects: 4
+net_num_objects: 10
 
 # --- Returns / GAE ---
 gae_lambda: 0.9
 discount_factor: 0.99
 
 # --- Losses ---
-entropy_coeff: 0.003
+entropy_coeff: 0.01
 ppo_epsilon: 0.2
 
 # --- Rewards ---
@@ -30,13 +30,14 @@ max_trajectory_length: 15000
 # Gradient steps taken after each trajectory is received (death event).
 death_sgd_steps: 0
 # Gradient steps taken every frame in steady-state (buffer-warm).
-frame_sgd_steps: 0 # 8
+frame_sgd_steps: 5
 learning_rate: 0.0003
 # Separate (typically higher) learning rate for the value network.
 value_lr: 0.001
 # Number of value gradient steps taken per policy gradient step.
-value_sgd_multiplier: 5
-batch_size: 2048
+value_sgd_multiplier: 1
+batch_size: 1024
+weight_decay: 0.001
 
 # --- Value loss ---
 # Huber loss delta: quadratic for errors < delta, linear beyond.
@@ -51,18 +52,20 @@ use_ppo_clip: true
 # Scale for pickup-proximity shaping reward (sum of 1/distance to each gold/powerup).
 pickup_proximity_scale: 20.0
 # Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
-asteroid_collision_scale: 1.0
+laser_collision_scale: 0.3
+# Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
+asteroid_collision_scale: 0.3
 # Scale for aim-alignment reward: cos(angle to nearest asteroid/enemy ship).
-aim_alignment_scale: 0.5
+aim_alignment_scale: 0.0
 # Scale for velocity-toward-nearest-pickup reward (dot of ship vel with pickup direction).
-vel_toward_pickup_scale: 0.2
+vel_toward_pickup_scale: 0.6
 # Scale for safety-distance penalty: -1/distance to nearest asteroid.
-asteroid_proximity_scale: 5.0
+asteroid_proximity_scale: 1.0
 
 # --- Inference throttling ---
 # Minimum milliseconds between neural-network queries per ship.
 # Between queries the last action is simply repeated.
-nn_query_time_ms: 500
+nn_query_time_ms: 125
 
 # Device selection
 infer_device: cpu

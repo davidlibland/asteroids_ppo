@@ -3,7 +3,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use burn::{
     backend::{Autodiff, ndarray::NdArray, wgpu::Wgpu},
-    nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
+    nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig},
     prelude::*,
 };
 use burn::tensor::backend::AutodiffBackend;
@@ -11,7 +11,7 @@ use burn::module::AutodiffModule;
 use burn::module::Initializer;
 use burn::optim::{Adam, GradientsParams, Optimizer};
 use burn::optim::adaptor::OptimizerAdaptor;
-use burn::tensor::{TensorData, activation::log_softmax, activation::silu};
+use burn::tensor::{TensorData, activation::log_softmax, activation::silu, activation::softmax};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tensorboard_rs::summary_writer::SummaryWriter;
 use std::fs;
 
-use crate::config::HyperParams;
+use crate::{components::Laser, config::HyperParams};
 use crate::constants::*;
 use crate::components::{ActivePowerups, Asteroid, EnemyFireCooldown, EnemyShip, Gold, PlayerShip, Powerup, SimConfig, Velocity, POWERUP_BIT_RAPID_FIRE};
 
@@ -33,6 +33,7 @@ pub enum SpaceObjectKind {
     Asteroid,
     Gold,
     PowerUp,
+    Laser,
 }
 
 #[allow(dead_code)]
@@ -91,6 +92,12 @@ pub struct Trajectory {
     /// until filled in, or is left as 0 if the ship dies before the next query.
     pub proxy_rewards: Vec<f32>,
     pub penalized_death: bool,
+    pub pickup_prox_rewards: Vec<f32>,
+    pub pickup_vel_rewards: Vec<f32>,
+    pub asteroid_prox_rewards: Vec<f32>,
+    pub asteroid_col_rewards: Vec<f32>,
+    pub laser_col_rewards: Vec<f32>,
+    pub aim_rewards: Vec<f32>,
 }
 
 #[allow(dead_code)]
@@ -112,6 +119,12 @@ impl Trajectory {
             old_log_probs: Vec::new(),
             proxy_rewards: Vec::new(),
             penalized_death: false,
+            pickup_prox_rewards: Vec::new(),
+            pickup_vel_rewards: Vec::new(),
+            asteroid_prox_rewards: Vec::new(),
+            asteroid_col_rewards: Vec::new(),
+            laser_col_rewards: Vec::new(),
+            aim_rewards: Vec::new(),
         }
     }
 }
@@ -135,71 +148,143 @@ pub type CpuTrainBackend = Autodiff<NdArray>;
 pub struct ResNetBlock<B: Backend> {
     norm: LayerNorm<B>,
     fc1: Linear<B>,
-    dropout: Dropout,
     fc2: Linear<B>,
 }
 
 impl<B: Backend> ResNetBlock<B> {
     pub fn new(device: &B::Device, dim: usize) -> Self {
         Self {
-            fc1: LinearConfig::new(dim, dim).init(device),
             norm: LayerNormConfig::new(dim).init(device),
-            dropout: DropoutConfig::new(0.1).init(),
-            fc2: LinearConfig::new(dim, dim).with_initializer(Initializer::Zeros).init(device),
+            fc1:  LinearConfig::new(dim, dim).init(device),
+            // Zero-init fc2 so the block is an identity at the start of training.
+            fc2:  LinearConfig::new(dim, dim).with_initializer(Initializer::Zeros).init(device),
         }
     }
 }
 
 impl<B: Backend> ResNetBlock<B> {
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let h = self.norm.forward(x.clone());
-        let h = self.fc1.forward(h);
+        let h = self.fc1.forward(x.clone());
+        let h = self.norm.forward(h);
         let h = silu(h);
-        let h = self.dropout.forward(h);
         let h = self.fc2.forward(h);
         x + h
     }
 }
 
-/// Two-layer policy network shared by all AI ships.
-/// Input: nearest object features; output: 7 logits (3 turn + 2 thrust + 2 laser).
+/// Policy / value network.
+///
+/// Architecture overview
+/// ─────────────────────
+/// Input tensor: [B, N, NET_INPUT_DIM=12] where each row encodes one nearby object.
+/// Feature layout per row (indices):
+///   0-3  : object pos(2) + vel(2)   ─┐ OBJECT stream
+///   8-11 : one-hot kind(4)           ─┘
+///   4-7  : own speed(1) + laser_cd(1) + powerup(2) ─ SELF stream (identical in every row)
+///
+/// 1. **Object encoder**: strips pos+vel+kind → [B, N, H] via Linear + 2 ResNetBlocks.
+/// 2. **Self encoder**:   strips own-state → [B, H] via a 2-layer MLP.
+/// 3. **Attention**:      self-enc as query, object-enc as keys/values (single head,
+///                        scaled dot-product).  Output: [B, H].
+/// 4. **Merge**:          concat(attn_out, self_enc) → Linear → [B, H].
+/// 5. **Decoder**:        2 ResNetBlocks + LayerNorm + SiLU → output projection.
+///
+/// Regularisation: weight-decay (AdamW) on all parameters.  No dropout.
 #[derive(Module, Debug)]
 pub struct RLNet<B: Backend> {
-    embedding: Linear<B>,
-    eblock1: ResNetBlock<B>,
-    eblock2: ResNetBlock<B>,
-    dblock1: ResNetBlock<B>,
-    dblock2: ResNetBlock<B>,
-    norm: LayerNorm<B>,
-    output: Linear<B>,
+    // hidden_dim is needed in forward() for the attention scale factor.
+    // #[module(skip)] excludes it from the saved record; it is restored
+    // correctly because RLNet::new() is always called before load_record().
+    #[module(skip)]
+    hidden_dim: usize,
+
+    // --- Object encoder ---
+    obj_embed: Linear<B>,       // OBJECT_INPUT_DIM → H
+    eblock1:   ResNetBlock<B>,  // H → H
+    eblock2:   ResNetBlock<B>,  // H → H
+
+    // --- Self encoder (2-layer MLP) ---
+    self_embed: Linear<B>,      // SELF_INPUT_DIM → H
+    self_fc2:   Linear<B>,      // H → H
+
+    // --- Single-head attention (self as Q, objects as K/V) ---
+    q_proj: Linear<B>,          // H → H
+    k_proj: Linear<B>,          // H → H
+    v_proj: Linear<B>,          // H → H
+
+    // --- Post-attention merge: concat(attn[H], self[H]) → H ---
+    merge_proj: Linear<B>,      // 2H → H
+
+    // --- Decoder ---
+    dblock1: ResNetBlock<B>,    // H → H
+    dblock2: ResNetBlock<B>,    // H → H
+    norm:    LayerNorm<B>,
+    output:  Linear<B>,         // H → output_dim
 }
 
 impl<B: Backend> RLNet<B> {
     pub fn new(device: &B::Device, hidden_dim: usize, output_dim: usize) -> Self {
         Self {
-            embedding: LinearConfig::new(NET_INPUT_DIM, hidden_dim).init(device),
-            eblock1: ResNetBlock::new(device, hidden_dim),
-            eblock2: ResNetBlock::new(device, hidden_dim),
-            dblock1: ResNetBlock::new(device, hidden_dim),
-            dblock2: ResNetBlock::new(device, hidden_dim),
-            norm: LayerNormConfig::new(hidden_dim).init(device),
-            output: LinearConfig::new(hidden_dim, output_dim).with_initializer(Initializer::Zeros).init(device),
+            hidden_dim,
+            obj_embed:  LinearConfig::new(OBJECT_INPUT_DIM, hidden_dim).init(device),
+            eblock1:    ResNetBlock::new(device, hidden_dim),
+            eblock2:    ResNetBlock::new(device, hidden_dim),
+            self_embed: LinearConfig::new(SELF_INPUT_DIM, hidden_dim).init(device),
+            self_fc2:   LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            q_proj:     LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            k_proj:     LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            v_proj:     LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            merge_proj: LinearConfig::new(hidden_dim * 2, hidden_dim).init(device),
+            dblock1:    ResNetBlock::new(device, hidden_dim),
+            dblock2:    ResNetBlock::new(device, hidden_dim),
+            norm:       LayerNormConfig::new(hidden_dim).init(device),
+            output:     LinearConfig::new(hidden_dim, output_dim)
+                            .with_initializer(Initializer::Zeros)
+                            .init(device),
         }
     }
 
     pub fn forward(&self, xs: Tensor<B, 3>) -> Tensor<B, 2> {
-        let xs: Tensor<B, 3> = self.embedding.forward(xs);
-        let xs = self.eblock1.forward(xs);
-        let xs = self.eblock2.forward(xs);
-        // Max-pool over the object dimension → [B, H]
-        let x: Tensor<B, 2> = xs.max_dim(1).squeeze_dim(1);
-        let x = silu(x);
+        // xs: [B, N, 12]
+        // --- Split into object features [B, N, OBJECT_INPUT_DIM] and self features [B, SELF_INPUT_DIM] ---
+        let self_feat = xs.clone().narrow(2, 0, SELF_INPUT_DIM)    // [B, N, SELF_INPUT_DIM]
+                          .narrow(1, 0, 1)    // [B, 1, SELF_INPUT_DIM]
+                          .squeeze_dim(1);    // [B, SELF_INPUT_DIM]
+        // Self features are identical across all N object rows; take row 0.
+        let obj_feat     = xs.clone().narrow(2, SELF_INPUT_DIM, OBJECT_INPUT_DIM);   // [B, N, OBJECT_INPUT_DIM]
+
+        // --- Object encoder: [B, N, 8] → [B, N, H] ---
+        let obj_enc = self.obj_embed.forward(obj_feat);
+        let obj_enc = self.eblock1.forward(obj_enc);
+        let obj_enc = self.eblock2.forward(obj_enc);
+
+        // --- Self encoder: [B, 4] → [B, H] ---
+        let self_enc = silu(self.self_embed.forward(self_feat));
+        let self_enc = silu(self.self_fc2.forward(self_enc));
+
+        // --- Scaled dot-product attention ---
+        // Query from self, keys and values from object encodings.
+        let scale = (self.hidden_dim as f64).sqrt() as f32;
+        let q = self.q_proj.forward(self_enc.clone())
+                    .unsqueeze_dim::<3>(1);              // [B, 1, H]
+        let k = self.k_proj.forward(obj_enc.clone())
+                    .swap_dims(1, 2);                    // [B, H, N]
+        let v = self.v_proj.forward(obj_enc);            // [B, N, H]
+
+        let scores   = q.matmul(k).div_scalar(scale);   // [B, 1, N]
+        let weights  = softmax(scores, 2);               // [B, 1, N]
+        let attn_out = weights.matmul(v).squeeze_dim(1); // [B, H]
+
+        // --- Merge: concat(attn_out, self_enc) → H ---
+        let merged = Tensor::cat(vec![attn_out, self_enc], 1);  // [B, 2H]
+        let x = silu(self.merge_proj.forward(merged));           // [B, H]
+
+        // --- Decoder ---
         let x = self.dblock1.forward(x);
         let x = self.dblock2.forward(x);
         let x = self.norm.forward(x);
         let x = silu(x);
-        let x = self.output.forward(x);
-        x
+        self.output.forward(x)
     }
 }
 
@@ -274,6 +359,34 @@ pub fn net_from_bytes_cpu(bytes: Vec<u8>, hidden_dim: usize) -> RLNet<CpuInferBa
     let record = Recorder::<CpuInferBackend>::load(&recorder, bytes, &device)
         .expect("failed to deserialize CPU net from bytes");
     RLNet::<CpuInferBackend>::new(&device, hidden_dim, POLICY_OUTPUT_DIM).load_record(record)
+}
+
+/// Load just the policy net from a run directory into a CPU inference net.
+/// Returns `None` and prints an error if loading fails.
+pub fn load_policy_net_from_dir_cpu(dir: &str, hidden_dim: usize) -> Option<RLNet<CpuInferBackend>> {
+    use burn::record::{BinFileRecorder, FullPrecisionSettings};
+    let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
+    let device: <CpuInferBackend as Backend>::Device = Default::default();
+    match RLNet::<CpuInferBackend>::new(&device, hidden_dim, POLICY_OUTPUT_DIM)
+        .load_file(format!("{dir}/policy"), &recorder, &device)
+    {
+        Ok(net) => { println!("[rl] Loaded policy net for inference from {dir}"); Some(net) }
+        Err(e)  => { eprintln!("[rl] Failed to load policy net from {dir}: {e}"); None }
+    }
+}
+
+/// Load just the policy net from a run directory into a GPU inference net.
+/// Returns `None` and prints an error if loading fails.
+pub fn load_policy_net_from_dir_gpu(dir: &str, hidden_dim: usize) -> Option<RLNet<GpuInferBackend>> {
+    use burn::record::{BinFileRecorder, FullPrecisionSettings};
+    let recorder = BinFileRecorder::<FullPrecisionSettings>::default();
+    let device: <GpuInferBackend as Backend>::Device = Default::default();
+    match RLNet::<GpuInferBackend>::new(&device, hidden_dim, POLICY_OUTPUT_DIM)
+        .load_file(format!("{dir}/policy"), &recorder, &device)
+    {
+        Ok(net) => { println!("[rl] Loaded policy net for inference from {dir}"); Some(net) }
+        Err(e)  => { eprintln!("[rl] Failed to load policy net from {dir}: {e}"); None }
+    }
 }
 
 // --- Generic training state ---
@@ -495,10 +608,11 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
         ordered_float::OrderedFloat(dx * dx + dy * dy)
     });
     let one_hot_kind = |kind: SpaceObjectKind| match kind {
-        SpaceObjectKind::Ship => [1.0, 0.0, 0.0, 0.0],
-        SpaceObjectKind::Asteroid => [0.0, 1.0, 0.0, 0.0],
-        SpaceObjectKind::Gold => [0.0, 0.0, 1.0, 0.0],
-        SpaceObjectKind::PowerUp => [0.0, 0.0, 0.0, 1.0],
+        SpaceObjectKind::Ship => [1.0, 0.0, 0.0, 0.0, 0.0],
+        SpaceObjectKind::Asteroid => [0.0, 1.0, 0.0, 0.0, 0.0],
+        SpaceObjectKind::Gold => [0.0, 0.0, 1.0, 0.0, 0.0],
+        SpaceObjectKind::PowerUp => [0.0, 0.0, 0.0, 1.0, 0.0],
+        SpaceObjectKind::Laser => [0.0, 0.0, 0.0, 0.0, 1.0],
     };
     // Layout (must match NET_INPUT_DIM = 12):
     //   pos(2) + vel(2) + own_speed(1) + laser_cooldown(1) + powerup_bits(2) + one_hot_kind(4)
@@ -506,9 +620,9 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
     let powerup_rapid  = ((state.powerup & POWERUP_BIT_RAPID_FIRE) != 0) as u8 as f32;
     let powerup_reserv = ((state.powerup >> 1) & 1) as f32;
     let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects.iter().map(|o|
-        [o.pos.x, o.pos.y, o.vel.x, o.vel.y, state.vel,
-         laser_cd, powerup_rapid, powerup_reserv,
-         one_hot_kind(o.kind)[0], one_hot_kind(o.kind)[1], one_hot_kind(o.kind)[2], one_hot_kind(o.kind)[3]]
+        [ state.vel, laser_cd, powerup_rapid, powerup_reserv,
+         o.pos.x, o.pos.y, o.vel.x, o.vel.y,
+         one_hot_kind(o.kind)[0], one_hot_kind(o.kind)[1], one_hot_kind(o.kind)[2], one_hot_kind(o.kind)[3], one_hot_kind(o.kind)[4]]
     ).collect();
     let mut padded = closest_states;
     while padded.len() < num_objects {
@@ -602,8 +716,21 @@ fn process_trajectory_on_thread<B>(
     writer.add_scalar("reward/total", total_return, step);
     writer.add_scalar("reward/score_pf", score_return.clone()/(1.0 + traj_length.clone()), step);
     writer.add_scalar("reward/score", score_return, step);
-    writer.add_scalar("reward/proxy", proxy_return, step);
     writer.add_scalar("reward/trajectory_length", traj_length, step);
+    writer.add_scalar("reward/proxy", proxy_return, step);
+    // Components of proxy rewards:
+    let pickup_prox_reward: f32 = traj.pickup_prox_rewards.iter().sum();
+    let pickup_vel_reward: f32 = traj.pickup_vel_rewards.iter().sum();
+    let asteroid_prox_rewards: f32 = traj.asteroid_prox_rewards.iter().sum();
+    let asteroid_col_reward: f32 = traj.asteroid_col_rewards.iter().sum();
+    let laser_col_reward: f32 = traj.laser_col_rewards.iter().sum();
+    let aim_reward: f32 = traj.aim_rewards.iter().sum();
+    writer.add_scalar("reward/pickup_prox_reward", pickup_prox_reward/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/pickup_vel_reward", pickup_vel_reward/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/asteroid_prox_rewards", asteroid_prox_rewards/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/asteroid_col_reward", asteroid_col_reward/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/laser_col_reward", laser_col_reward/(1.0 + traj_length.clone()), step);
+    writer.add_scalar("reward/aim_reward", aim_reward/(1.0 + traj_length.clone()), step);
     // Compute the explained variance:
     if hp.use_value_net {
         let var_returns = advantages.clone().iter().zip(&values).map(|(a, v)| (a - v).powi(2)).sum::<f32>() / t as f32;
@@ -625,7 +752,11 @@ struct StepStats {
 
 impl StepStats {
     fn new() -> Self {
-        Self { adv_mean_sum: 0.0, adv_std_sum: 0.0, n_batches: 0 }
+        Self { 
+            adv_mean_sum: 0.0, 
+            adv_std_sum: 0.0, 
+            n_batches: 0
+        }
     }
     fn flush(&mut self, writer: &mut SummaryWriter, step: usize) {
         if self.n_batches == 0 { return; }
@@ -691,7 +822,7 @@ fn train_steps_on_thread<B>(
                     let net = inner.value_net.as_ref().unwrap();
                     let values = net.forward(states_tensor.clone());
                     let diff = values - value_target_tensor.clone();
-                    let abs_diff = diff.abs();
+                    let abs_diff = diff.clone().abs();
                     // Huber: quadratic for |e| <= delta, linear beyond.
                     let small_part = abs_diff.clone().clamp(0.0, hp.huber_delta).square() * 0.5;
                     let large_part = (abs_diff - hp.huber_delta).clamp(0.0, 1e9_f32) * hp.huber_delta;
@@ -699,7 +830,12 @@ fn train_steps_on_thread<B>(
 
                     if *step % 100 == 0 && vi == 0 {
                         let v = value_loss.clone().into_scalar().to_f64();
+                        let v_var = value_target_tensor.clone().square().mean().into_scalar().to_f32();
                         writer.add_scalar("train/value_loss", v as f32, *step);
+                        writer.add_scalar("train/val_tgt_mean",  value_target_tensor.clone().mean().into_scalar().to_f32(), *step);
+                        writer.add_scalar("train/val_tgt_var",  v_var, *step);
+                        writer.add_scalar("train/val_tgt_std",  v_var.sqrt(), *step);
+                        writer.add_scalar("train/val_bias",  diff.mean().into_scalar().to_f32(), *step);
                     }
 
                     let raw = value_loss.backward();
@@ -849,6 +985,7 @@ where
         writer.add_scalar("hparams/aim_alignment_scale",      hp.aim_alignment_scale,         0);
         writer.add_scalar("hparams/vel_toward_pickup_scale",  hp.vel_toward_pickup_scale,     0);
         writer.add_scalar("hparams/asteroid_proximity_scale", hp.asteroid_proximity_scale,    0);
+        writer.add_scalar("hparams/weight_decay",              hp.weight_decay as f32,         0);
 
         loop {
             let mut got_traj = false;
@@ -945,8 +1082,9 @@ pub fn record_trajectories(
     )>,
     player_query: Query<(&Transform, &Velocity), With<PlayerShip>>,
     asteroid_query: Query<(&Transform, &Velocity, &Asteroid)>,
-    gold_query: Query<&Transform, With<Gold>>,
-    powerup_query: Query<&Transform, With<Powerup>>,
+    gold_query: Query<(&Transform, &Velocity), With<Gold>>,
+    powerup_query: Query<(&Transform, &Velocity), With<Powerup>>,
+    laser_query: Query<(&Transform, &Velocity, &Laser)>,
 ) {
     // Throttle: only query the NN (and push SAR triples) once per nn_query_time_ms.
     // Between queries, enemy_ai_control already repeats the last action via traj.actions.last().
@@ -987,12 +1125,22 @@ pub fn record_trajectories(
         .map(|(tf, vel, ast)| (tf.translation.truncate(), vel.0, ast.radius))
         .collect();
 
-    let pickups: Vec<Vec2> = gold_query.iter().chain(powerup_query.iter())
-        .map(|tf| tf.translation.truncate())
+    let gold: Vec<(Vec2, Vec2)> = gold_query.iter()
+        .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
+        .collect();
+
+    let powerups: Vec<(Vec2, Vec2)> = powerup_query.iter()
+        .map(|(tf, vel)| (tf.translation.truncate(), vel.0))
+        .collect();
+
+    let pickups: Vec<(Vec2, Vec2)> = gold.clone().into_iter().chain(powerups.clone().into_iter()).collect();
+
+    let lasers: Vec<(Vec2, Vec2, &Laser)> = laser_query.iter()
+        .map(|(tf, vel, las)| (tf.translation.truncate(), vel.0, las))
         .collect();
 
     // Pass 1: build a ShipState, flat_state, and proxy_reward for every enemy ship.
-    let mut ship_data: Vec<(Entity, ShipState, Vec<f32>, f32)> = Vec::new();
+    let mut ship_data: Vec<(Entity, ShipState, Vec<f32>, [f32;7])> = Vec::new();
     for (entity, tf, vel_comp, _traj, ship_powerups, fire_cooldown) in param_set.p0().iter() {
         let ship_pos = tf.translation.truncate();
         let ship_vel = vel_comp.0;
@@ -1028,6 +1176,19 @@ pub fn record_trajectories(
         for &(apos, avel, _) in &asteroids {
             objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Asteroid });
         }
+        for &(apos, avel) in &gold {
+            objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Gold });
+        }
+        for &(apos, avel) in &powerups {
+            objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::PowerUp });
+        }
+        for &(apos, avel, las) in &lasers {
+            match las.owner {
+                Some((e, _)) => if e == entity { continue; }
+                _ => {}
+            };
+            objects.push(SpaceObject { pos: relative_pos(apos), vel: rotate_r(avel), kind: SpaceObjectKind::Laser });
+        }
 
         let closest_objects = smallest_by_key(&objects, hp.net_num_objects, |o| {
             let dx = o.pos.x;
@@ -1047,15 +1208,15 @@ pub fn record_trajectories(
         // retroactively to the PREVIOUS SAR entry (action t-1) in Pass 2.
         // This satisfies causality: proxy_rewards[t-1] = f(s_t), i.e. it
         // reflects the outcome of the action that led us here.
-        let mut proxy_reward = 0.0f32;
 
         // 1. Pickup proximity: reward proportional to 1/distance for every
         //    gold coin and powerup currently on the map.
+        let mut pickup_prox_reward = 0.0f32;
         if hp.pickup_proximity_scale != 0.0 {
-            for &pickup_pos in &pickups {
-                let dist = relative_pos(pickup_pos).length();
+            for (pickup_pos, _) in &pickups {
+                let dist = relative_pos(pickup_pos.clone()).length();
                 if dist > 1.0 {
-                    proxy_reward += hp.pickup_proximity_scale / dist;
+                    pickup_prox_reward += hp.pickup_proximity_scale / dist;
                 }
             }
         }
@@ -1063,6 +1224,7 @@ pub fn record_trajectories(
         // 2. Asteroid-collision penalty: for each asteroid whose extrapolated
         //    trajectory intersects the ship, subtract scale / time_to_collision.
         //    All geometry is in the ship-local rotated frame.
+        let mut asteroid_col_reward = 0.0f32;
         if hp.asteroid_collision_scale != 0.0 {
             let ship_vel_r = rotate_r(ship_vel);
             for &(apos, avel, aradius) in &asteroids {
@@ -1076,15 +1238,44 @@ pub fn record_trajectories(
                 // time = distance / speed_towards = dist² / (-dot)
                 let time_to_hit = dist_sq / (-dot);
                 let future_pos = rel_pos_a + rel_vel_a * time_to_hit;
-                if future_pos.length() < aradius + ENEMY_SHIP_RADIUS {
-                    proxy_reward -= hp.asteroid_collision_scale / time_to_hit;
+                let sin_a = (rel_pos_a.y / (1.0+rel_pos_a.length())).abs();
+                let aim_scale = if rel_pos_a.x > 0.0 {sin_a} else {1.0};
+                // Don't penalize too much if we're aiming at it.
+                let rel_distance = (aradius + ENEMY_SHIP_RADIUS)/(aradius + ENEMY_SHIP_RADIUS+future_pos.length());
+                asteroid_col_reward -= aim_scale.sqrt()*hp.asteroid_collision_scale*rel_distance / time_to_hit;
+            }
+        }
+
+        // 2. Laser-collision penalty: for each laser whose extrapolated
+        //    trajectory intersects the ship, subtract scale / time_to_collision.
+        //    All geometry is in the ship-local rotated frame.
+        let mut laser_col_reward = 0.0f32;
+        if hp.laser_collision_scale != 0.0 {
+            let ship_vel_r = rotate_r(ship_vel);
+            for &(apos, avel, las) in &lasers {
+                match las.owner {
+                    Some((e, _)) => if e==entity {continue;}
+                    _ => {}
                 }
+                let rel_pos_a = relative_pos(apos);
+                let rel_vel_a = rotate_r(avel) - ship_vel_r;
+                let dist_sq = rel_pos_a.length_squared();
+                if dist_sq < 1e-6 { continue; }
+                // dot < 0  ⟹  asteroid is closing on the ship
+                let dot = rel_pos_a.dot(rel_vel_a);
+                if dot >= 0.0 { continue; }
+                // time = distance / speed_towards = dist² / (-dot)
+                let time_to_hit = dist_sq / (-dot);
+                let future_pos = rel_pos_a + rel_vel_a * time_to_hit;
+                let rel_distance = (2.0*ENEMY_SHIP_RADIUS)/(2.0*ENEMY_SHIP_RADIUS+future_pos.length());
+                laser_col_reward -= hp.laser_collision_scale*rel_distance / time_to_hit;
             }
         }
 
         // 3. Aim alignment: reward for facing the nearest asteroid or enemy ship.
         //    In the rotated frame the ship always points along +X, so cos(angle to
         //    object) = rel_pos.x / dist.  Only count objects in the forward hemisphere.
+        let mut aim_reward = 0.0f32;
         if hp.aim_alignment_scale != 0.0 {
             let nearest_target = objects.iter()
                 .filter(|o| matches!(o.kind, SpaceObjectKind::Asteroid | SpaceObjectKind::Ship))
@@ -1093,15 +1284,16 @@ pub fn record_trajectories(
                 let dist = t.pos.length();
                 if dist > 1.0 {
                     let cos_angle = (t.pos.x / dist).max(0.0);
-                    proxy_reward += hp.aim_alignment_scale * cos_angle;
+                    aim_reward += hp.aim_alignment_scale * cos_angle;
                 }
             }
         }
 
         // 4. Velocity toward nearest pickup: reward the component of ship velocity
         //    pointing at the closest gold coin or powerup.
+        let mut pickup_vel_reward = 0.0f32;
         if hp.vel_toward_pickup_scale != 0.0 && !pickups.is_empty() {
-            let nearest_pickup = pickups.iter()
+            let nearest_pickup = pickups.iter().map(|(p, _)| p)
                 .min_by_key(|&&p| ordered_float::OrderedFloat(relative_pos(p).length_squared()))
                 .copied();
             if let Some(pickup_pos) = nearest_pickup {
@@ -1110,7 +1302,7 @@ pub fn record_trajectories(
                 if dist > 1.0 {
                     let ship_vel_r = rotate_r(ship_vel);
                     let vel_component = ship_vel_r.dot(pickup_rel / dist);
-                    proxy_reward += hp.vel_toward_pickup_scale
+                    pickup_vel_reward += hp.vel_toward_pickup_scale
                         * (vel_component / SHIP_MAX_SPEED).max(0.0);
                 }
             }
@@ -1118,16 +1310,23 @@ pub fn record_trajectories(
 
         // 5. Safety distance: soft penalty proportional to -1/distance to the
         //    nearest asteroid, regardless of heading or trajectory.
+        let mut asteroid_prox_reward = 0.0f32;
         if hp.asteroid_proximity_scale != 0.0 && !asteroids.is_empty() {
             let nearest_dist = asteroids.iter()
                 .map(|&(apos, _, _)| relative_pos(apos).length())
                 .fold(f32::INFINITY, f32::min);
             if nearest_dist > 1.0 {
-                proxy_reward -= hp.asteroid_proximity_scale / nearest_dist;
+                asteroid_prox_reward -= hp.asteroid_proximity_scale / nearest_dist;
             }
         }
+        let proxy_reward = pickup_prox_reward + pickup_vel_reward + asteroid_prox_reward + asteroid_col_reward + laser_col_reward + aim_reward;
 
-        ship_data.push((entity, state, flat_state, proxy_reward));
+        ship_data.push((
+            entity, 
+            state, 
+            flat_state, 
+            [proxy_reward, pickup_prox_reward, pickup_vel_reward, asteroid_prox_reward, asteroid_col_reward, laser_col_reward, aim_reward] 
+        ));
     }
     // p0 borrow is dropped here; it can be re-acquired mutably below.
 
@@ -1144,7 +1343,7 @@ pub fn record_trajectories(
     // The proxy_reward computed above is assigned retroactively to the *last*
     // existing entry (action t-1), then a fresh 0.0 is pushed for action t.
     let mut p0 = param_set.p0();
-    for (i, (entity, state, _, proxy_reward)) in ship_data.into_iter().enumerate() {
+    for (i, (entity, state, _, proxy_reward_data)) in ship_data.into_iter().enumerate() {
         let logits = &all_logits[i * POLICY_OUTPUT_DIM..(i + 1) * POLICY_OUTPUT_DIM];
 
         let turn_idx   = softmax_sample(&logits[0..3], &mut rng);
@@ -1165,6 +1364,7 @@ pub fn record_trajectories(
         };
 
         if let Ok((_, _, _, mut traj, _, _)) = p0.get_mut(entity) {
+            let [proxy_reward, pickup_prox_reward, pickup_vel_reward, asteroid_prox_reward, asteroid_col_reward, laser_col_reward, aim_reward] = proxy_reward_data;
             // Retroactively fill in the proxy reward for the previous action.
             if let Some(last) = traj.proxy_rewards.last_mut() {
                 *last = proxy_reward;
@@ -1173,7 +1373,18 @@ pub fn record_trajectories(
             traj.actions.push(action);
             traj.rewards.push(0);
             traj.old_log_probs.push(old_log_prob);
-            traj.proxy_rewards.push(0.0);
+            // Forward fill, so that the last frame gets a reasonable proxy_reward
+            // Note, this is actually the reward from the last action,
+            // We are just using it as an estimate for the reward at the next step.
+            // It will be backfilled by the actual proxy reward for the next step
+            // unless we die.
+            traj.proxy_rewards.push(proxy_reward);
+            traj.pickup_prox_rewards.push(pickup_prox_reward);
+            traj.pickup_vel_rewards.push(pickup_vel_reward);
+            traj.asteroid_prox_rewards.push(asteroid_prox_reward);
+            traj.asteroid_col_rewards.push(asteroid_col_reward);
+            traj.laser_col_rewards.push(laser_col_reward);
+            traj.aim_rewards.push(aim_reward);
         }
     }
 }

@@ -41,7 +41,15 @@ pub const RAPID_FIRE_DURATION: f32 = 8.0;
 pub const RAPID_FIRE_COOLDOWN: f32 = 0.08;
 pub const POWERUP_REWARD: i32 = 50;
 
+// Per-stream input dims for the split-encoder architecture.
+// Object stream: relative pos(2) + relative vel(2) + one-hot kind(4).
+// Self stream:   own speed(1) + laser cooldown(1) + powerup bits(2).
+// These must sum to NET_INPUT_DIM when object rows are packed as:
+//   [pos(0-1), vel(2-3), self_feats(4-7), kind(8-11)]
+pub const OBJECT_INPUT_DIM: usize = 9; // pos(2) + vel(2) + kind(5)
+pub const SELF_INPUT_DIM:   usize = 4; // speed(1) + laser_cd(1) + powerup(2)
+
 // Policy network fixed dimensions (determined by game state encoding and action space;
 // not tuneable without changing the input/output format).
-pub const NET_INPUT_DIM: usize = 12; // 2 (pos) + 2 (vel) + 1 (own speed) + 1 (laser cooldown) + 2 (powerup bits) + 4 (one-hot kind)
+pub const NET_INPUT_DIM: usize = OBJECT_INPUT_DIM+SELF_INPUT_DIM; // 2 (pos) + 2 (vel) + 1 (own speed) + 1 (laser cooldown) + 2 (powerup bits) + 5 (one-hot kind)
 pub const POLICY_OUTPUT_DIM: usize = 7; // 3 (turn) + 2 (thrust) + 2 (laser)
