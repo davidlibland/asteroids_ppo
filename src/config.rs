@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use bevy::prelude::Resource;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use bevy::prelude::Resource;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Which compute device to use for inference or training.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -87,6 +87,8 @@ pub struct HyperParams {
     /// Scale factor for safety-distance penalty: -1/distance to nearest asteroid.
     /// Penalises loitering close to any asteroid regardless of heading.
     pub asteroid_proximity_scale: f32,
+    // Scale to reward movement (exploration)
+    pub movement_reward_scale: f32,
 
     // --- Regularisation ---
     /// L2 weight-decay applied to all network parameters via AdamW-style decay.
@@ -127,14 +129,22 @@ impl fmt::Display for HyperParams {
         writeln!(f, "    death_penalty:         {}", self.death_penalty)?;
 
         writeln!(f, "\n  [Replay Buffer]")?;
-        writeln!(f, "    max_trajectory_length: {}", self.max_trajectory_length)?;
+        writeln!(
+            f,
+            "    max_trajectory_length: {}",
+            self.max_trajectory_length
+        )?;
 
         writeln!(f, "\n  [SGD Schedule]")?;
         writeln!(f, "    frame_sgd_steps:       {}", self.frame_sgd_steps)?;
         writeln!(f, "    death_sgd_steps:       {}", self.death_sgd_steps)?;
         writeln!(f, "    learning_rate:         {}", self.learning_rate)?;
         writeln!(f, "    value_lr:              {}", self.value_lr)?;
-        writeln!(f, "    value_sgd_multiplier:  {}", self.value_sgd_multiplier)?;
+        writeln!(
+            f,
+            "    value_sgd_multiplier:  {}",
+            self.value_sgd_multiplier
+        )?;
         writeln!(f, "    batch_size:            {}", self.batch_size)?;
 
         writeln!(f, "\n  [Value Loss]")?;
@@ -145,12 +155,41 @@ impl fmt::Display for HyperParams {
         writeln!(f, "    use_ppo_clip:          {}", self.use_ppo_clip)?;
 
         writeln!(f, "\n  [Proxy Rewards]")?;
-        writeln!(f, "    pickup_proximity_scale:    {}", self.pickup_proximity_scale)?;
-        writeln!(f, "    laser_collision_scale:  {}", self.laser_collision_scale)?;
-        writeln!(f, "    asteroid_collision_scale:  {}", self.asteroid_collision_scale)?;
-        writeln!(f, "    aim_alignment_scale:       {}", self.aim_alignment_scale)?;
-        writeln!(f, "    vel_toward_pickup_scale:   {}", self.vel_toward_pickup_scale)?;
-        writeln!(f, "    asteroid_proximity_scale:  {}", self.asteroid_proximity_scale)?;
+        writeln!(
+            f,
+            "    pickup_proximity_scale:    {}",
+            self.pickup_proximity_scale
+        )?;
+        writeln!(
+            f,
+            "    laser_collision_scale:  {}",
+            self.laser_collision_scale
+        )?;
+        writeln!(
+            f,
+            "    asteroid_collision_scale:  {}",
+            self.asteroid_collision_scale
+        )?;
+        writeln!(
+            f,
+            "    aim_alignment_scale:       {}",
+            self.aim_alignment_scale
+        )?;
+        writeln!(
+            f,
+            "    vel_toward_pickup_scale:   {}",
+            self.vel_toward_pickup_scale
+        )?;
+        writeln!(
+            f,
+            "    asteroid_proximity_scale:  {}",
+            self.asteroid_proximity_scale
+        )?;
+        writeln!(
+            f,
+            "    movement_reward_scale:  {}",
+            self.movement_reward_scale
+        )?;
 
         writeln!(f, "\n  [Regularisation]")?;
         writeln!(f, "    weight_decay:          {}", self.weight_decay)?;
@@ -160,7 +199,7 @@ impl fmt::Display for HyperParams {
 
         writeln!(f, "\n  [Device Selection]")?;
         writeln!(f, "    infer_device:          {}", self.infer_device)?;
-        write!(f,   "    train_device:          {}", self.train_device)
+        write!(f, "    train_device:          {}", self.train_device)
     }
 }
 
@@ -190,6 +229,7 @@ impl Default for HyperParams {
             aim_alignment_scale: 0.0,
             vel_toward_pickup_scale: 0.0,
             asteroid_proximity_scale: 0.0,
+            movement_reward_scale: 0.0,
             weight_decay: 1e-4,
             nn_query_time_ms: 500,
             infer_device: DeviceChoice::Cpu,
@@ -226,33 +266,62 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     // --- Hyperparameter overrides ---
-    #[arg(long)] pub net_hidden_dim: Option<usize>,
-    #[arg(long)] pub net_num_objects: Option<usize>,
-    #[arg(long)] pub gae_lambda: Option<f32>,
-    #[arg(long)] pub discount_factor: Option<f32>,
-    #[arg(long)] pub entropy_coeff: Option<f32>,
-    #[arg(long)] pub ppo_epsilon: Option<f32>,
-    #[arg(long)] pub death_penalty: Option<i32>,
-    #[arg(long)] pub max_trajectory_length: Option<usize>,
-    #[arg(long)] pub frame_sgd_steps: Option<usize>,
-    #[arg(long)] pub death_sgd_steps: Option<usize>,
-    #[arg(long)] pub learning_rate: Option<f64>,
-    #[arg(long)] pub value_lr: Option<f64>,
-    #[arg(long)] pub value_sgd_multiplier: Option<usize>,
-    #[arg(long)] pub batch_size: Option<usize>,
-    #[arg(long)] pub huber_delta: Option<f32>,
-    #[arg(long)] pub use_value_net: Option<bool>,
-    #[arg(long)] pub use_ppo_clip: Option<bool>,
-    #[arg(long, value_enum)] pub infer_device: Option<DeviceChoice>,
-    #[arg(long, value_enum)] pub train_device: Option<DeviceChoice>,
-    #[arg(long)] pub pickup_proximity_scale: Option<f32>,
-    #[arg(long)] pub laser_collision_scale: Option<f32>,
-    #[arg(long)] pub asteroid_collision_scale: Option<f32>,
-    #[arg(long)] pub aim_alignment_scale: Option<f32>,
-    #[arg(long)] pub vel_toward_pickup_scale: Option<f32>,
-    #[arg(long)] pub asteroid_proximity_scale: Option<f32>,
-    #[arg(long)] pub weight_decay: Option<f64>,
-    #[arg(long)] pub nn_query_time_ms: Option<u64>,
+    #[arg(long)]
+    pub net_hidden_dim: Option<usize>,
+    #[arg(long)]
+    pub net_num_objects: Option<usize>,
+    #[arg(long)]
+    pub gae_lambda: Option<f32>,
+    #[arg(long)]
+    pub discount_factor: Option<f32>,
+    #[arg(long)]
+    pub entropy_coeff: Option<f32>,
+    #[arg(long)]
+    pub ppo_epsilon: Option<f32>,
+    #[arg(long)]
+    pub death_penalty: Option<i32>,
+    #[arg(long)]
+    pub max_trajectory_length: Option<usize>,
+    #[arg(long)]
+    pub frame_sgd_steps: Option<usize>,
+    #[arg(long)]
+    pub death_sgd_steps: Option<usize>,
+    #[arg(long)]
+    pub learning_rate: Option<f64>,
+    #[arg(long)]
+    pub value_lr: Option<f64>,
+    #[arg(long)]
+    pub value_sgd_multiplier: Option<usize>,
+    #[arg(long)]
+    pub batch_size: Option<usize>,
+    #[arg(long)]
+    pub huber_delta: Option<f32>,
+    #[arg(long)]
+    pub use_value_net: Option<bool>,
+    #[arg(long)]
+    pub use_ppo_clip: Option<bool>,
+    #[arg(long, value_enum)]
+    pub infer_device: Option<DeviceChoice>,
+    #[arg(long, value_enum)]
+    pub train_device: Option<DeviceChoice>,
+    #[arg(long)]
+    pub pickup_proximity_scale: Option<f32>,
+    #[arg(long)]
+    pub laser_collision_scale: Option<f32>,
+    #[arg(long)]
+    pub asteroid_collision_scale: Option<f32>,
+    #[arg(long)]
+    pub aim_alignment_scale: Option<f32>,
+    #[arg(long)]
+    pub vel_toward_pickup_scale: Option<f32>,
+    #[arg(long)]
+    pub asteroid_proximity_scale: Option<f32>,
+    #[arg(long)]
+    pub movement_reward_scale: Option<f32>,
+    #[arg(long)]
+    pub weight_decay: Option<f64>,
+    #[arg(long)]
+    pub nn_query_time_ms: Option<u64>,
 }
 
 /// Load and merge hyperparameters:
@@ -261,7 +330,11 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     // Step 1: find config file path
     let file_path: Option<PathBuf> = cli.config.clone().or_else(|| {
         let default = PathBuf::from("config.yaml");
-        if default.exists() { Some(default) } else { None }
+        if default.exists() {
+            Some(default)
+        } else {
+            None
+        }
     });
 
     // Step 2: parse file (or use defaults)
@@ -273,12 +346,18 @@ pub fn load_config(cli: &Cli) -> HyperParams {
                     parsed
                 }
                 Err(e) => {
-                    eprintln!("[config] Failed to parse {}: {e}; using defaults.", path.display());
+                    eprintln!(
+                        "[config] Failed to parse {}: {e}; using defaults.",
+                        path.display()
+                    );
                     HyperParams::default()
                 }
             },
             Err(e) => {
-                eprintln!("[config] Cannot read {}: {e}; using defaults.", path.display());
+                eprintln!(
+                    "[config] Cannot read {}: {e}; using defaults.",
+                    path.display()
+                );
                 HyperParams::default()
             }
         }
@@ -287,33 +366,90 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     };
 
     // Step 3: apply individual CLI overrides
-    if let Some(v) = cli.net_hidden_dim        { hp.net_hidden_dim        = v; }
-    if let Some(v) = cli.net_num_objects       { hp.net_num_objects       = v; }
-    if let Some(v) = cli.gae_lambda            { hp.gae_lambda            = v; }
-    if let Some(v) = cli.discount_factor       { hp.discount_factor       = v; }
-    if let Some(v) = cli.entropy_coeff         { hp.entropy_coeff         = v; }
-    if let Some(v) = cli.ppo_epsilon           { hp.ppo_epsilon           = v; }
-    if let Some(v) = cli.death_penalty         { hp.death_penalty         = v; }
-    if let Some(v) = cli.max_trajectory_length { hp.max_trajectory_length = v; }
-    if let Some(v) = cli.frame_sgd_steps       { hp.frame_sgd_steps       = v; }
-    if let Some(v) = cli.death_sgd_steps       { hp.death_sgd_steps       = v; }
-    if let Some(v) = cli.learning_rate         { hp.learning_rate         = v; }
-    if let Some(v) = cli.value_lr             { hp.value_lr              = v; }
-    if let Some(v) = cli.value_sgd_multiplier { hp.value_sgd_multiplier  = v; }
-    if let Some(v) = cli.batch_size            { hp.batch_size            = v; }
-    if let Some(v) = cli.huber_delta           { hp.huber_delta           = v; }
-    if let Some(v) = cli.use_value_net         { hp.use_value_net         = v; }
-    if let Some(v) = cli.use_ppo_clip          { hp.use_ppo_clip          = v; }
-    if let Some(v) = cli.infer_device          { hp.infer_device          = v; }
-    if let Some(v) = cli.train_device          { hp.train_device          = v; }
-    if let Some(v) = cli.pickup_proximity_scale   { hp.pickup_proximity_scale   = v; }
-    if let Some(v) = cli.laser_collision_scale { hp.laser_collision_scale = v; }
-    if let Some(v) = cli.asteroid_collision_scale { hp.asteroid_collision_scale = v; }
-    if let Some(v) = cli.aim_alignment_scale      { hp.aim_alignment_scale      = v; }
-    if let Some(v) = cli.vel_toward_pickup_scale  { hp.vel_toward_pickup_scale  = v; }
-    if let Some(v) = cli.asteroid_proximity_scale { hp.asteroid_proximity_scale = v; }
-    if let Some(v) = cli.weight_decay             { hp.weight_decay             = v; }
-    if let Some(v) = cli.nn_query_time_ms         { hp.nn_query_time_ms         = v; }
+    if let Some(v) = cli.net_hidden_dim {
+        hp.net_hidden_dim = v;
+    }
+    if let Some(v) = cli.net_num_objects {
+        hp.net_num_objects = v;
+    }
+    if let Some(v) = cli.gae_lambda {
+        hp.gae_lambda = v;
+    }
+    if let Some(v) = cli.discount_factor {
+        hp.discount_factor = v;
+    }
+    if let Some(v) = cli.entropy_coeff {
+        hp.entropy_coeff = v;
+    }
+    if let Some(v) = cli.ppo_epsilon {
+        hp.ppo_epsilon = v;
+    }
+    if let Some(v) = cli.death_penalty {
+        hp.death_penalty = v;
+    }
+    if let Some(v) = cli.max_trajectory_length {
+        hp.max_trajectory_length = v;
+    }
+    if let Some(v) = cli.frame_sgd_steps {
+        hp.frame_sgd_steps = v;
+    }
+    if let Some(v) = cli.death_sgd_steps {
+        hp.death_sgd_steps = v;
+    }
+    if let Some(v) = cli.learning_rate {
+        hp.learning_rate = v;
+    }
+    if let Some(v) = cli.value_lr {
+        hp.value_lr = v;
+    }
+    if let Some(v) = cli.value_sgd_multiplier {
+        hp.value_sgd_multiplier = v;
+    }
+    if let Some(v) = cli.batch_size {
+        hp.batch_size = v;
+    }
+    if let Some(v) = cli.huber_delta {
+        hp.huber_delta = v;
+    }
+    if let Some(v) = cli.use_value_net {
+        hp.use_value_net = v;
+    }
+    if let Some(v) = cli.use_ppo_clip {
+        hp.use_ppo_clip = v;
+    }
+    if let Some(v) = cli.infer_device {
+        hp.infer_device = v;
+    }
+    if let Some(v) = cli.train_device {
+        hp.train_device = v;
+    }
+    if let Some(v) = cli.pickup_proximity_scale {
+        hp.pickup_proximity_scale = v;
+    }
+    if let Some(v) = cli.laser_collision_scale {
+        hp.laser_collision_scale = v;
+    }
+    if let Some(v) = cli.asteroid_collision_scale {
+        hp.asteroid_collision_scale = v;
+    }
+    if let Some(v) = cli.aim_alignment_scale {
+        hp.aim_alignment_scale = v;
+    }
+    if let Some(v) = cli.vel_toward_pickup_scale {
+        hp.vel_toward_pickup_scale = v;
+    }
+    if let Some(v) = cli.asteroid_proximity_scale {
+        hp.asteroid_proximity_scale = v;
+    }
+    if let Some(v) = cli.movement_reward_scale {
+        hp.movement_reward_scale = v;
+    }
+    if let Some(v) = cli.weight_decay {
+        hp.weight_decay = v;
+    }
+    if let Some(v) = cli.nn_query_time_ms {
+        hp.nn_query_time_ms = v;
+    }
 
     hp
 }
