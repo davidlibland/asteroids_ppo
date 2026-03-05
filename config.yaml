@@ -54,10 +54,12 @@ pickup_proximity_scale: 2.5
 # Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
 laser_collision_scale: 0.015
 # Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
+# At typical proximity (rel_dist≈0.5, time_to_hit≈1s) costs ≈0.06, slightly more than
+# perfect aim (0.05). Set to ~2.2x aim_alignment_scale.
 asteroid_collision_scale: 0.015
 # Scale for aim-alignment reward: cos(lead angle to nearest asteroid/enemy ship).
-# Uses LASER_SPEED intercept geometry.
-aim_alignment_scale: 0.05
+# Uses LASER_SPEED intercept geometry. Modulated by laser-ready factor.
+aim_alignment_scale: 0.01
 # Scale for aim-alignment reward toward pickups (gold/powerups).
 # Uses ENEMY_SHIP_SPEED intercept geometry (ship movement, not laser).
 pickup_aim_scale: 0.05

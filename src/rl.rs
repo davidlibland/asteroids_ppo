@@ -14,6 +14,7 @@ use burn::{
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::f32::consts::PI;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -740,6 +741,22 @@ fn angle_to_hit(proj_vel: f32, obj_pos: Vec2, obj_vel: Vec2) -> Option<f32> {
     return Some(contact_pos.y.atan2(contact_pos.x));
 }
 
+fn angle_indicator(maybe_angle: Option<f32>) -> f32 {
+    maybe_angle
+        .map(|a| {
+            // Wrap to (-π, π] so that e.g. 2π is treated the same as 0.
+            ((a + PI).rem_euclid(2.0 * PI) - PI).abs()
+        })
+        .map(|angle_error| {
+            if angle_error < (PI / 2.0) {
+                4.0 * (angle_error - PI / 2.0).powi(2) / PI.powi(2)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0)
+}
+
 /// Flatten a [`ShipState`] into the fixed-length input vector fed to the policy network.
 ///
 /// **Layout** — each row corresponds to one nearby object; there are `num_objects`
@@ -778,6 +795,8 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
     let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects
         .iter()
         .map(|o| {
+            let laser_angle = angle_to_hit(LASER_SPEED, o.pos, o.vel);
+            let ship_angle = angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel);
             [
                 state.vel.x,
                 state.vel.y,
@@ -789,16 +808,10 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
                 o.vel.x,
                 o.vel.y,
                 ENEMY_SHIP_RADIUS / (ENEMY_SHIP_RADIUS + o.pos.length()),
-                angle_to_hit(LASER_SPEED, o.pos, o.vel).unwrap_or(0.0),
-                angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel).unwrap_or(0.0),
-                0.3 / (0.3
-                    + angle_to_hit(LASER_SPEED, o.pos, o.vel)
-                        .unwrap_or(3.14)
-                        .abs()),
-                0.3 / (0.3
-                    + angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel)
-                        .unwrap_or(3.14)
-                        .abs()),
+                laser_angle.unwrap_or(0.0),
+                ship_angle.unwrap_or(0.0),
+                angle_indicator(laser_angle),
+                angle_indicator(ship_angle),
                 one_hot_kind(o.kind)[0],
                 one_hot_kind(o.kind)[1],
                 one_hot_kind(o.kind)[2],
@@ -1683,11 +1696,15 @@ pub fn record_trajectories(
             .components
             .push(pickup_aim_award.compute(&closest_objects));
 
+        // Aim reward only makes sense when the ship can actually fire: scale it down
+        // linearly as the laser cooldown timer counts down toward zero.
+        let laser_ready_factor =
+            (1.0 - fire_cooldown.0.remaining_secs() / ENEMY_FIRE_COOLDOWN_MAX).clamp(0.0, 1.0);
         let asteroid_aim_award = AimAward {
             proj_vel: LASER_SPEED,
             self_vel: Vec2::ZERO,
             name: "asteroid_aim".to_owned(),
-            scale: hp.aim_alignment_scale,
+            scale: hp.aim_alignment_scale * laser_ready_factor,
             objects: HashSet::from([SpaceObjectKind::Asteroid, SpaceObjectKind::Ship]),
         };
         proxy_award_collection
@@ -1864,10 +1881,8 @@ impl ProxyAwardComputer for AimAward {
             // |angle| = 0 means perfectly aimed; π/2 means 90° off.
             // cos(|angle|).max(0) falls smoothly from 1 (on target) to 0 (≥90° off).
             // None (no intercept possible) is treated as angle = π → reward = 0.
-            let angle_error = angle_to_hit(self.proj_vel, *pos, rel_vel)
-                .map(|a| a.abs())
-                .unwrap_or(std::f32::consts::PI);
-            aim_reward += self.scale * angle_error.cos().max(0.0);
+            let maybe_angle = angle_to_hit(self.proj_vel, *pos, rel_vel);
+            aim_reward += self.scale * angle_indicator(maybe_angle);
         }
         ProxyAward {
             name: self.name.clone(),
@@ -1894,6 +1909,74 @@ impl ProxyAwardComputer for MovementAward {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
+
+    // --- angle_indicator ---
+
+    #[test]
+    fn test_angle_indicator_standard() {
+        // None → 0
+        assert_eq!(angle_indicator(None), 0.0);
+
+        // angle = 0 → 1
+        assert_eq!(angle_indicator(Some(0.0)), 1.0);
+
+        // |angle| = π/2 → 0 (boundary; tolerance for float rounding in the wrap step)
+        assert!(
+            angle_indicator(Some(PI / 2.0)) < 1e-6,
+            "expected ~0 at π/2, got {}",
+            angle_indicator(Some(PI / 2.0))
+        );
+        assert!(
+            angle_indicator(Some(-PI / 2.0)) < 1e-6,
+            "expected ~0 at -π/2, got {}",
+            angle_indicator(Some(-PI / 2.0))
+        );
+
+        // |angle| > π/2 → 0
+        assert_eq!(angle_indicator(Some(PI)), 0.0);
+        assert_eq!(angle_indicator(Some(-PI)), 0.0);
+
+        // always in [0, 1] across [-π, π]
+        for i in -100..=100 {
+            let angle = i as f32 * PI / 100.0;
+            let v = angle_indicator(Some(angle));
+            assert!(
+                (0.0..=1.0).contains(&v),
+                "angle={angle:.4}, value={v} out of [0,1]"
+            );
+        }
+    }
+
+    #[test]
+    fn test_angle_indicator_wraps_large_angles() {
+        // 2π ≡ 0 → should give 1
+        assert!(
+            (angle_indicator(Some(2.0 * PI)) - 1.0).abs() < 1e-5,
+            "2π should wrap to 0 → 1.0"
+        );
+
+        // π/4 + 2π ≡ π/4; -π/4 - 2π ≡ -π/4; both should equal angle_indicator(π/4)
+        let expected = angle_indicator(Some(PI / 4.0));
+        assert!(
+            (angle_indicator(Some(PI / 4.0 + 2.0 * PI)) - expected).abs() < 1e-5,
+            "π/4 + 2π should match π/4"
+        );
+        assert!(
+            (angle_indicator(Some(-PI / 4.0 - 2.0 * PI)) - expected).abs() < 1e-5,
+            "-π/4 - 2π should match π/4"
+        );
+
+        // always in [0, 1] even for large out-of-range angles
+        for i in -300..=300 {
+            let angle = i as f32 * PI / 10.0;
+            let v = angle_indicator(Some(angle));
+            assert!(
+                (0.0..=1.0).contains(&v),
+                "angle={angle:.4}, value={v} out of [0,1]"
+            );
+        }
+    }
 
     /// Solve for the intersection of the proj ray (from origin at `angle`) and the
     /// object ray (from `obj_pos` with velocity `obj_vel`), then assert the travel
