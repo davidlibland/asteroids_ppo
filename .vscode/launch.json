@@ -4,6 +4,7 @@
     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
+        
         {
             "name": "Debug executable 'astroids'",
             "type": "lldb",
@@ -15,6 +16,18 @@
                 ]
             },
             "args": []
+        },
+        {
+            "name": "Debug executable 'astroids headless'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "run",
+                    "--bin=astroids"
+                ]
+            },
+            "args": ["--headless", "--ships 50", "--fresh"]
         },
         {
             "name": "Debug unit tests in executable 'astroids'",

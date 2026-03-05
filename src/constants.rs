@@ -46,7 +46,7 @@ pub const POWERUP_REWARD: i32 = 50;
 // Self stream:   own speed(1) + laser cooldown(1) + powerup bits(2).
 // These must sum to NET_INPUT_DIM when object rows are packed as:
 //   [pos(0-1), vel(2-3), self_feats(4-7), kind(8-11)]
-pub const OBJECT_INPUT_DIM: usize = 9; // pos(2) + vel(2) + kind(5)
+pub const OBJECT_INPUT_DIM: usize = 14; // pos(2) + vel(2) + inv_dist(1) + aim(2), laser_focus(1) + ship_focus(1) + kind(5)
 pub const SELF_INPUT_DIM: usize = 5; // vel(2) + laser_cd(1) + powerup(2)
 
 // Policy network fixed dimensions (determined by game state encoding and action space;

@@ -78,9 +78,12 @@ pub struct HyperParams {
     /// Scale factor for the asteroid-collision penalty (-1/time_to_collision).
     /// Applied retroactively to the action that led to the observed state.
     pub asteroid_collision_scale: f32,
-    /// Scale factor for aim-alignment reward: cos(angle to nearest asteroid/enemy).
-    /// Encourages facing targets.
+    /// Scale factor for aim-alignment reward: cos(lead angle to nearest asteroid/enemy ship).
+    /// Uses LASER_SPEED intercept geometry. Encourages facing targets before firing.
     pub aim_alignment_scale: f32,
+    /// Scale factor for aim-alignment reward toward pickups.
+    /// Uses ENEMY_SHIP_SPEED intercept geometry (ship movement, not laser).
+    pub pickup_aim_scale: f32,
     /// Scale factor for velocity-toward-nearest-pickup reward.
     /// Encourages actively moving toward gold/powerups.
     pub vel_toward_pickup_scale: f32,
@@ -177,6 +180,11 @@ impl fmt::Display for HyperParams {
         )?;
         writeln!(
             f,
+            "    pickup_aim_scale:          {}",
+            self.pickup_aim_scale
+        )?;
+        writeln!(
+            f,
             "    vel_toward_pickup_scale:   {}",
             self.vel_toward_pickup_scale
         )?;
@@ -227,6 +235,7 @@ impl Default for HyperParams {
             laser_collision_scale: 0.0,
             asteroid_collision_scale: 0.0,
             aim_alignment_scale: 0.0,
+            pickup_aim_scale: 0.0,
             vel_toward_pickup_scale: 0.0,
             asteroid_proximity_scale: 0.0,
             movement_reward_scale: 0.0,
@@ -312,6 +321,8 @@ pub struct Cli {
     pub asteroid_collision_scale: Option<f32>,
     #[arg(long)]
     pub aim_alignment_scale: Option<f32>,
+    #[arg(long)]
+    pub pickup_aim_scale: Option<f32>,
     #[arg(long)]
     pub vel_toward_pickup_scale: Option<f32>,
     #[arg(long)]
@@ -434,6 +445,9 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     }
     if let Some(v) = cli.aim_alignment_scale {
         hp.aim_alignment_scale = v;
+    }
+    if let Some(v) = cli.pickup_aim_scale {
+        hp.pickup_aim_scale = v;
     }
     if let Some(v) = cli.vel_toward_pickup_scale {
         hp.vel_toward_pickup_scale = v;

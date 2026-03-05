@@ -1,3 +1,4 @@
+use bevy::math::FloatPow;
 use bevy::prelude::*;
 use burn::module::AutodiffModule;
 use burn::module::Initializer;
@@ -216,13 +217,41 @@ impl<B: Backend> ResNetBlock<B> {
 
 impl<B: Backend> ResNetBlock<B> {
     pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
-        let h = self.fc1.forward(x.clone());
-        let h = self.norm.forward(h);
+        let h = self.norm.forward(x.clone());
+        let h = self.fc1.forward(h);
         let h = silu(h);
         let h = self.fc2.forward(h);
         x + h
     }
 }
+
+#[derive(Module, Debug)]
+pub struct NetBlock<B: Backend> {
+    norm: LayerNorm<B>,
+    fc: Linear<B>,
+}
+
+impl<B: Backend> NetBlock<B> {
+    pub fn new(device: &B::Device, dim: usize) -> Self {
+        Self {
+            norm: LayerNormConfig::new(dim).init(device),
+            fc: LinearConfig::new(dim, dim)
+                .with_initializer(Initializer::XavierNormal { gain: 1.52 })
+                .init(device),
+        }
+    }
+}
+
+impl<B: Backend> NetBlock<B> {
+    pub fn forward<const D: usize>(&self, x: Tensor<B, D>) -> Tensor<B, D> {
+        let x = self.norm.forward(x);
+        let x = self.fc.forward(x);
+        let x = silu(x);
+        x
+    }
+}
+
+type Block<B> = NetBlock<B>;
 
 /// Policy / value network.
 ///
@@ -251,9 +280,9 @@ pub struct RLNet<B: Backend> {
     hidden_dim: usize,
 
     // --- Object encoder ---
-    obj_embed: Linear<B>,    // OBJECT_INPUT_DIM → H
-    eblock1: ResNetBlock<B>, // H → H
-    eblock2: ResNetBlock<B>, // H → H
+    obj_embed: Linear<B>, // OBJECT_INPUT_DIM → H
+    eblock1: Block<B>,    // H → H
+    eblock2: Block<B>,    // H → H
 
     // --- Self encoder (2-layer MLP) ---
     self_embed: Linear<B>, // SELF_INPUT_DIM → H
@@ -268,8 +297,8 @@ pub struct RLNet<B: Backend> {
     merge_proj: Linear<B>, // 2H → H
 
     // --- Decoder ---
-    dblock1: ResNetBlock<B>, // H → H
-    dblock2: ResNetBlock<B>, // H → H
+    dblock1: Block<B>, // H → H
+    dblock2: Block<B>, // H → H
     norm: LayerNorm<B>,
     output: Linear<B>, // H → output_dim
 }
@@ -279,16 +308,16 @@ impl<B: Backend> RLNet<B> {
         Self {
             hidden_dim,
             obj_embed: LinearConfig::new(OBJECT_INPUT_DIM, hidden_dim).init(device),
-            eblock1: ResNetBlock::new(device, hidden_dim),
-            eblock2: ResNetBlock::new(device, hidden_dim),
+            eblock1: Block::new(device, hidden_dim),
+            eblock2: Block::new(device, hidden_dim),
             self_embed: LinearConfig::new(SELF_INPUT_DIM, hidden_dim).init(device),
             self_fc2: LinearConfig::new(hidden_dim, hidden_dim).init(device),
             q_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
             k_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
             v_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
             merge_proj: LinearConfig::new(hidden_dim * 2, hidden_dim).init(device),
-            dblock1: ResNetBlock::new(device, hidden_dim),
-            dblock2: ResNetBlock::new(device, hidden_dim),
+            dblock1: Block::new(device, hidden_dim),
+            dblock2: Block::new(device, hidden_dim),
             norm: LayerNormConfig::new(hidden_dim).init(device),
             output: LinearConfig::new(hidden_dim, output_dim)
                 .with_initializer(Initializer::Zeros)
@@ -681,6 +710,36 @@ where
     indices[..k.min(v.len())].iter().map(|&i| &v[i]).collect()
 }
 
+fn angle_to_hit(proj_vel: f32, obj_pos: Vec2, obj_vel: Vec2) -> Option<f32> {
+    let a = obj_vel.length_squared() - proj_vel.squared();
+    if a == 0.0 {
+        return None;
+    }
+    let b = 2.0 * (obj_pos.x * obj_vel.x + obj_pos.y * obj_vel.y);
+    let c = obj_pos.length_squared();
+    let disc_sq = b.squared() - 4.0 * a * c;
+    if disc_sq < 0.0 {
+        return None;
+    }
+    let disc = disc_sq.sqrt();
+    let t1 = (-b + disc) / (2.0 * a);
+    let t2 = (-b - disc) / (2.0 * a);
+    if t1 < 0.0 && t2 < 0.0 {
+        return None;
+    }
+    let t = if t1 < 0.0 {
+        t2
+    } else if t2 < 0.0 {
+        t1
+    } else if t1 < t2 {
+        t1
+    } else {
+        t2
+    };
+    let contact_pos = obj_pos + t * obj_vel;
+    return Some(contact_pos.y.atan2(contact_pos.x));
+}
+
 /// Flatten a [`ShipState`] into the fixed-length input vector fed to the policy network.
 ///
 /// **Layout** — each row corresponds to one nearby object; there are `num_objects`
@@ -715,6 +774,7 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
     let laser_cd = (state.laser_cooldown_remaining / ENEMY_FIRE_COOLDOWN_MAX).clamp(0.0, 1.0);
     let powerup_rapid = ((state.powerup & POWERUP_BIT_RAPID_FIRE) != 0) as u8 as f32;
     let powerup_reserv = ((state.powerup >> 1) & 1) as f32;
+
     let closest_states: Vec<[f32; NET_INPUT_DIM]> = closest_objects
         .iter()
         .map(|o| {
@@ -728,6 +788,17 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
                 o.pos.y,
                 o.vel.x,
                 o.vel.y,
+                ENEMY_SHIP_RADIUS / (ENEMY_SHIP_RADIUS + o.pos.length()),
+                angle_to_hit(LASER_SPEED, o.pos, o.vel).unwrap_or(0.0),
+                angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel).unwrap_or(0.0),
+                0.3 / (0.3
+                    + angle_to_hit(LASER_SPEED, o.pos, o.vel)
+                        .unwrap_or(3.14)
+                        .abs()),
+                0.3 / (0.3
+                    + angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel)
+                        .unwrap_or(3.14)
+                        .abs()),
                 one_hot_kind(o.kind)[0],
                 one_hot_kind(o.kind)[1],
                 one_hot_kind(o.kind)[2],
@@ -1226,6 +1297,7 @@ where
             0,
         );
         writer.add_scalar("hparams/aim_alignment_scale", hp.aim_alignment_scale, 0);
+        writer.add_scalar("hparams/pickup_aim_scale", hp.pickup_aim_scale, 0);
         writer.add_scalar(
             "hparams/vel_toward_pickup_scale",
             hp.vel_toward_pickup_scale,
@@ -1600,6 +1672,28 @@ pub fn record_trajectories(
             .components
             .push(movement_reward.compute(&closest_objects));
 
+        let pickup_aim_award = AimAward {
+            proj_vel: ENEMY_SHIP_SPEED,
+            self_vel: rship_vel,
+            name: "pickup_aim".to_owned(),
+            scale: hp.pickup_aim_scale,
+            objects: HashSet::from([SpaceObjectKind::Gold, SpaceObjectKind::PowerUp]),
+        };
+        proxy_award_collection
+            .components
+            .push(pickup_aim_award.compute(&closest_objects));
+
+        let asteroid_aim_award = AimAward {
+            proj_vel: LASER_SPEED,
+            self_vel: Vec2::ZERO,
+            name: "asteroid_aim".to_owned(),
+            scale: hp.aim_alignment_scale,
+            objects: HashSet::from([SpaceObjectKind::Asteroid, SpaceObjectKind::Ship]),
+        };
+        proxy_award_collection
+            .components
+            .push(asteroid_aim_award.compute(&closest_objects));
+
         let state = ShipState {
             vel: rship_vel,
             powerup: ship_powerups.flags,
@@ -1607,23 +1701,6 @@ pub fn record_trajectories(
             objects: closest_objects,
         };
         let flat_state = state_to_flat_vector(&state, hp.net_num_objects);
-
-        // 3. Aim alignment: reward for facing the nearest asteroid or enemy ship.
-        //    In the rotated frame the ship always points along +X, so cos(angle to
-        //    object) = rel_pos.x / dist.  Only count objects in the forward hemisphere.
-        // let mut aim_reward = 0.0f32;
-        // if hp.aim_alignment_scale != 0.0 {
-        //     let nearest_target = objects.iter()
-        //         .filter(|o| matches!(o.kind, SpaceObjectKind::Asteroid | SpaceObjectKind::Ship))
-        //         .min_by_key(|o| ordered_float::OrderedFloat(o.pos.length_squared()));
-        //     if let Some(t) = nearest_target {
-        //         let dist = t.pos.length();
-        //         if dist > 1.0 {
-        //             let cos_angle = (t.pos.x / dist).max(0.0);
-        //             aim_reward += hp.aim_alignment_scale * cos_angle;
-        //         }
-        //     }
-        // }
 
         ship_data.push((entity, state, flat_state, proxy_award_collection));
     }
@@ -1767,6 +1844,38 @@ impl ProxyAwardComputer for CollisionAward {
     }
 }
 
+struct AimAward {
+    proj_vel: f32,
+    self_vel: Vec2,
+    name: String,
+    scale: f32,
+    objects: HashSet<SpaceObjectKind>,
+}
+
+impl ProxyAwardComputer for AimAward {
+    fn compute(&self, objects: &[SpaceObject]) -> ProxyAward {
+        let relevant_objects = objects
+            .iter()
+            .filter(|SpaceObject { kind, .. }| self.objects.contains(kind));
+        let mut aim_reward = 0.0f32;
+        for SpaceObject { pos, vel, .. } in relevant_objects {
+            let rel_vel = *vel - self.self_vel;
+            // angle_to_hit returns the lead angle relative to the ship's forward (+X).
+            // |angle| = 0 means perfectly aimed; π/2 means 90° off.
+            // cos(|angle|).max(0) falls smoothly from 1 (on target) to 0 (≥90° off).
+            // None (no intercept possible) is treated as angle = π → reward = 0.
+            let angle_error = angle_to_hit(self.proj_vel, *pos, rel_vel)
+                .map(|a| a.abs())
+                .unwrap_or(std::f32::consts::PI);
+            aim_reward += self.scale * angle_error.cos().max(0.0);
+        }
+        ProxyAward {
+            name: self.name.clone(),
+            value: aim_reward,
+        }
+    }
+}
+
 struct MovementAward {
     self_vel: Vec2,
     name: String,
@@ -1779,5 +1888,154 @@ impl ProxyAwardComputer for MovementAward {
             name: self.name.clone(),
             value: self.self_vel.length() * self.scale,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Solve for the intersection of the proj ray (from origin at `angle`) and the
+    /// object ray (from `obj_pos` with velocity `obj_vel`), then assert the travel
+    /// times for both parties are equal to within 1e-4.
+    fn assert_times_match(proj_vel: f32, obj_pos: Vec2, obj_vel: Vec2, angle: f32) {
+        let proj_dir = Vec2::new(angle.cos(), angle.sin());
+        // Solve: s * proj_dir - t * obj_vel = obj_pos  (2x2 linear system)
+        let det = proj_dir.x * (-obj_vel.y) - (-obj_vel.x) * proj_dir.y;
+
+        let (proj_time, obj_time) = if det.abs() > 1e-6 {
+            // Non-collinear: standard 2x2 Cramer's rule
+            let s = (obj_pos.x * (-obj_vel.y) - (-obj_vel.x) * obj_pos.y) / det;
+            let t = (proj_dir.x * obj_pos.y - proj_dir.y * obj_pos.x) / det;
+            assert!(s >= -1e-5, "projectile travels backward (s={s})");
+            assert!(t >= -1e-5, "object travels backward (t={t})");
+            (s / proj_vel, (t * obj_vel).length() / obj_vel.length())
+        } else {
+            // Collinear rays: fall back to solving the quadratic (same algebra as
+            // angle_to_hit itself) to locate the contact point, then derive times.
+            let a = obj_vel.length_squared() - proj_vel * proj_vel;
+            let b = 2.0 * obj_pos.dot(obj_vel);
+            let c = obj_pos.length_squared();
+            let disc = (b * b - 4.0 * a * c).sqrt();
+            let t1 = (-b + disc) / (2.0 * a);
+            let t2 = (-b - disc) / (2.0 * a);
+            let t = if t1 < 0.0 {
+                t2
+            } else if t2 < 0.0 {
+                t1
+            } else {
+                t1.min(t2)
+            };
+            assert!(
+                t >= -1e-5,
+                "object travels backward in collinear case (t={t})"
+            );
+            let contact = obj_pos + t * obj_vel;
+            let s = contact.length(); // proj_dir is a unit vector, so s = projection distance
+            (s / proj_vel, (t * obj_vel).length() / obj_vel.length())
+        };
+
+        assert!(
+            (proj_time - obj_time).abs() < 1e-4,
+            "times don't match: proj_time={proj_time}, obj_time={obj_time}"
+        );
+    }
+
+    // --- hit cases ---
+
+    /// Diagonal approach: proj faster than object (a < 0), standard path.
+    #[test]
+    fn test_angle_to_hit_diagonal_approach() {
+        let proj_vel = 5.0_f32;
+        let obj_pos = Vec2::new(3.0, 4.0);
+        let obj_vel = Vec2::new(-1.0, -2.0);
+        let angle = angle_to_hit(proj_vel, obj_pos, obj_vel).unwrap();
+        assert_times_match(proj_vel, obj_pos, obj_vel, angle);
+    }
+
+    /// Object moving directly toward the origin; expected intercept angle is 0.
+    #[test]
+    fn test_angle_to_hit_directly_toward_origin() {
+        let proj_vel = 10.0_f32;
+        let obj_pos = Vec2::new(10.0, 0.0);
+        let obj_vel = Vec2::new(-5.0, 0.0);
+        let angle = angle_to_hit(proj_vel, obj_pos, obj_vel).unwrap();
+        assert!(angle.abs() < 1e-4, "expected angle≈0, got {angle}");
+        assert_times_match(proj_vel, obj_pos, obj_vel, angle);
+    }
+
+    /// Object moving perpendicular to the origin–object axis.
+    #[test]
+    fn test_angle_to_hit_perpendicular_movement() {
+        let proj_vel = 5.0_f32;
+        let obj_pos = Vec2::new(0.0, 5.0);
+        let obj_vel = Vec2::new(-3.0, 0.0);
+        let angle = angle_to_hit(proj_vel, obj_pos, obj_vel).unwrap();
+        assert_times_match(proj_vel, obj_pos, obj_vel, angle);
+    }
+
+    /// Object faster than projectile but heading toward the origin (a > 0, both t > 0);
+    /// the function should return the sooner of the two intercept times.
+    #[test]
+    fn test_angle_to_hit_object_faster_heading_toward_origin() {
+        let proj_vel = 3.0_f32;
+        let obj_pos = Vec2::new(5.0, 0.0);
+        let obj_vel = Vec2::new(-10.0, 0.0);
+        let angle = angle_to_hit(proj_vel, obj_pos, obj_vel).unwrap();
+        assert!(angle.abs() < 1e-4, "expected angle≈0, got {angle}");
+        assert_times_match(proj_vel, obj_pos, obj_vel, angle);
+    }
+
+    /// Negative-y quadrant: mirror of the diagonal case.
+    #[test]
+    fn test_angle_to_hit_negative_y_quadrant() {
+        let proj_vel = 5.0_f32;
+        let obj_pos = Vec2::new(3.0, -4.0);
+        let obj_vel = Vec2::new(-1.0, 2.0);
+        let angle = angle_to_hit(proj_vel, obj_pos, obj_vel).unwrap();
+        assert!(
+            angle < 0.0,
+            "expected negative angle for lower-half intercept"
+        );
+        assert_times_match(proj_vel, obj_pos, obj_vel, angle);
+    }
+
+    // --- None cases ---
+
+    /// a == 0: projectile speed equals object speed — quadratic degenerates.
+    #[test]
+    fn test_angle_to_hit_none_equal_speeds() {
+        // obj_vel = (3,4) has length 5 == proj_vel
+        let result = angle_to_hit(5.0, Vec2::new(3.0, 4.0), Vec2::new(3.0, 4.0));
+        assert!(result.is_none(), "expected None when speeds are equal");
+    }
+
+    /// disc_sq < 0: object moves fast across the field of fire, no real solution.
+    #[test]
+    fn test_angle_to_hit_none_no_real_intersection() {
+        // Object much faster, moving perpendicular → discriminant < 0
+        let result = angle_to_hit(1.0, Vec2::new(0.0, 5.0), Vec2::new(10.0, 0.0));
+        assert!(
+            result.is_none(),
+            "expected None when discriminant is negative"
+        );
+    }
+
+    /// Both quadratic roots negative: object is faster and fleeing.
+    #[test]
+    fn test_angle_to_hit_none_object_escaping() {
+        // proj_vel=3 < obj_vel=10, object moving away along x-axis
+        let result = angle_to_hit(3.0, Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0));
+        assert!(result.is_none(), "expected None when object is escaping");
+    }
+
+    /// Object directly behind origin and moving further away.
+    #[test]
+    fn test_angle_to_hit_none_object_behind_and_away() {
+        let result = angle_to_hit(5.0, Vec2::new(-10.0, 0.0), Vec2::new(-5.0, 0.0));
+        assert!(
+            result.is_none(),
+            "expected None for object behind and retreating"
+        );
     }
 }

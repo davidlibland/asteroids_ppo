@@ -50,19 +50,23 @@ use_ppo_clip: true
 
 # --- Proxy rewards ---
 # Scale for pickup-proximity shaping reward (sum of 1/distance to each gold/powerup).
-pickup_proximity_scale: 20.0
+pickup_proximity_scale: 2.5
 # Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
-laser_collision_scale: 0.03
+laser_collision_scale: 0.015
 # Scale for asteroid-collision penalty (-1/time_to_collision for on-course asteroids).
-asteroid_collision_scale: 0.03
-# Scale for aim-alignment reward: cos(angle to nearest asteroid/enemy ship).
-aim_alignment_scale: 0.0
+asteroid_collision_scale: 0.015
+# Scale for aim-alignment reward: cos(lead angle to nearest asteroid/enemy ship).
+# Uses LASER_SPEED intercept geometry.
+aim_alignment_scale: 0.05
+# Scale for aim-alignment reward toward pickups (gold/powerups).
+# Uses ENEMY_SHIP_SPEED intercept geometry (ship movement, not laser).
+pickup_aim_scale: 0.05
 # Scale for velocity-toward-nearest-pickup reward (dot of ship vel with pickup direction).
-vel_toward_pickup_scale: 0.6
+vel_toward_pickup_scale: 0.5
 # Scale for safety-distance penalty: -1/distance to nearest asteroid.
-asteroid_proximity_scale: 1.0
+asteroid_proximity_scale: 0.5
 # Reward for moving
-movement_reward_scale: 0.0001
+movement_reward_scale: 0.0003
 
 # --- Inference throttling ---
 # Minimum milliseconds between neural-network queries per ship.

@@ -214,27 +214,32 @@ pub fn laser_enemy_ship_collision(
             if lpos.distance(epos) < ENEMY_SHIP_RADIUS {
                 hit_lasers.insert(laser_entity);
                 hit_enemies.insert(enemy_entity);
-                commands.entity(laser_entity).despawn();
-                // Read enemy score before despawn for gold drops.
-                let enemy_score_val = traj_query.get(enemy_entity)
-                    .map(|(es, _)| es.0).unwrap_or(0);
-                if let Ok((_, mut trajectory)) = traj_query.get_mut(enemy_entity) {
-                    trajectory.penalized_death = false;
-                    validate_trajectory(&trajectory, &rl_resource);
-                }
-                commands.entity(enemy_entity).despawn();
-                spawn_gold_drops(&mut commands, &mut meshes, &mut materials, epos, enemy_score_val);
+                if let Some(mut ecmds) = commands.get_entity(laser_entity) { ecmds.despawn(); }
+                // Guard against enemy already despawned by a sibling system
+                // (e.g. ship_asteroid_collision) whose deferred commands were
+                // applied before this system ran.
+                if commands.get_entity(enemy_entity).is_some() {
+                    // Read enemy score before despawn for gold drops.
+                    let enemy_score_val = traj_query.get(enemy_entity)
+                        .map(|(es, _)| es.0).unwrap_or(0);
+                    if let Ok((_, mut trajectory)) = traj_query.get_mut(enemy_entity) {
+                        trajectory.penalized_death = false;
+                        validate_trajectory(&trajectory, &rl_resource);
+                    }
+                    commands.entity(enemy_entity).despawn();
+                    spawn_gold_drops(&mut commands, &mut meshes, &mut materials, epos, enemy_score_val);
 
-                // Credit the player with points for destroying the enemy ship, but only if
-                // the laser was theirs (owner == None).
-                match laser.owner {
-                    None => { score.0 += ENEMY_SHIP_POINTS; }
-                    Some((owner_entity, fired_at_step)) => {
-                        if let Ok((mut escore, mut traj)) = traj_query.get_mut(owner_entity) {
-                            escore.0 += ENEMY_SHIP_POINTS;
-                            tot_enemy_score.0 += ENEMY_SHIP_POINTS;
-                            if fired_at_step < traj.rewards.len() {
-                                traj.rewards[fired_at_step] += ENEMY_SHIP_POINTS as i32;
+                    // Credit the player with points for destroying the enemy ship, but only if
+                    // the laser was theirs (owner == None).
+                    match laser.owner {
+                        None => { score.0 += ENEMY_SHIP_POINTS; }
+                        Some((owner_entity, fired_at_step)) => {
+                            if let Ok((mut escore, mut traj)) = traj_query.get_mut(owner_entity) {
+                                escore.0 += ENEMY_SHIP_POINTS;
+                                tot_enemy_score.0 += ENEMY_SHIP_POINTS;
+                                if fired_at_step < traj.rewards.len() {
+                                    traj.rewards[fired_at_step] += ENEMY_SHIP_POINTS as i32;
+                                }
                             }
                         }
                     }
