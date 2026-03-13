@@ -26,14 +26,15 @@ pub const MIN_ASTEROIDS: usize = 5;
 pub const INITIAL_ENEMY_SHIPS: u32 = 4;
 pub const ENEMY_SHIP_POINTS: u32 = 5;
 pub const ENEMY_SHIP_SPEED: f32 = 120.0;
-pub const ENEMY_SHIP_RADIUS: f32 = 15.0;
+pub const ENEMY_SHIP_RADIUS: f32 = 10.0;
 pub const ENEMY_FIRE_COOLDOWN_MIN: f32 = 1.5;
 pub const ENEMY_FIRE_COOLDOWN_MAX: f32 = 3.0;
+pub const LASER_RADIUS: f32 = 1.0;
 
 // Pickups
 pub const GOLD_POINTS: u32 = 200;
 pub const MAX_GOLD_FROM_SHIP: u32 = 5;
-pub const PICKUP_RADIUS: f32 = 12.0;
+pub const PICKUP_RADIUS: f32 = 7.0;
 pub const POWER_UP_LIFETIME: f32 = 5.0;
 pub const POWER_UP_BLINK_START: f32 = 1.5;
 pub const SMALL_ASTEROID_PICKUP_CHANCE: f32 = 0.3;

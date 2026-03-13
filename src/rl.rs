@@ -57,6 +57,7 @@ pub struct SpaceObject {
     pub pos: Vec2,
     pub vel: Vec2,
     pub kind: SpaceObjectKind,
+    pub radius: f32,
 }
 
 #[allow(dead_code)]
@@ -797,6 +798,7 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
         .map(|o| {
             let laser_angle = angle_to_hit(LASER_SPEED, o.pos, o.vel);
             let ship_angle = angle_to_hit(ENEMY_SHIP_SPEED, o.pos, o.vel - state.vel);
+            let length_scale = ENEMY_SHIP_RADIUS + o.radius;
             [
                 state.vel.x,
                 state.vel.y,
@@ -807,7 +809,7 @@ pub fn state_to_flat_vector(state: &ShipState, num_objects: usize) -> Vec<f32> {
                 o.pos.y,
                 o.vel.x,
                 o.vel.y,
-                ENEMY_SHIP_RADIUS / (ENEMY_SHIP_RADIUS + o.pos.length()),
+                length_scale / (length_scale + o.pos.length()),
                 laser_angle.unwrap_or(0.0),
                 ship_angle.unwrap_or(0.0),
                 angle_indicator(laser_angle),
@@ -1552,6 +1554,7 @@ pub fn record_trajectories(
                 pos: relative_pos(epos),
                 vel: rotate_r(evel),
                 kind: SpaceObjectKind::Ship,
+                radius: ENEMY_SHIP_RADIUS,
             });
         }
         if let Some((ppos, pvel)) = player {
@@ -1559,13 +1562,15 @@ pub fn record_trajectories(
                 pos: relative_pos(ppos),
                 vel: rotate_r(pvel),
                 kind: SpaceObjectKind::Ship,
+                radius: ENEMY_SHIP_RADIUS,
             });
         }
-        for &(apos, avel, _) in &asteroids {
+        for &(apos, avel, radius) in &asteroids {
             objects.push(SpaceObject {
                 pos: relative_pos(apos),
                 vel: rotate_r(avel),
                 kind: SpaceObjectKind::Asteroid,
+                radius: radius,
             });
         }
         for &(apos, avel) in &gold {
@@ -1573,6 +1578,7 @@ pub fn record_trajectories(
                 pos: relative_pos(apos),
                 vel: rotate_r(avel),
                 kind: SpaceObjectKind::Gold,
+                radius: PICKUP_RADIUS,
             });
         }
         for &(apos, avel) in &powerups {
@@ -1580,6 +1586,7 @@ pub fn record_trajectories(
                 pos: relative_pos(apos),
                 vel: rotate_r(avel),
                 kind: SpaceObjectKind::PowerUp,
+                radius: PICKUP_RADIUS,
             });
         }
         for &(apos, avel, las) in &lasers {
@@ -1595,6 +1602,7 @@ pub fn record_trajectories(
                 pos: relative_pos(apos),
                 vel: rotate_r(avel),
                 kind: SpaceObjectKind::Laser,
+                radius: LASER_RADIUS,
             });
         }
 
@@ -1625,7 +1633,6 @@ pub fn record_trajectories(
 
         let pickup_col_reward = CollisionAward {
             self_vel: rship_vel,
-            length_scale: 2.0 * ENEMY_SHIP_RADIUS,
             name: "pickup_approach".to_owned(),
             scale: hp.vel_toward_pickup_scale,
             objects: HashSet::from([SpaceObjectKind::Gold, SpaceObjectKind::PowerUp]),
@@ -1645,7 +1652,6 @@ pub fn record_trajectories(
 
         let asteroid_col_reward = CollisionAward {
             self_vel: rship_vel,
-            length_scale: ENEMY_SHIP_RADIUS + ASTEROID_LARGE_RADIUS,
             name: "asteroid_collision".to_owned(),
             scale: -hp.asteroid_collision_scale,
             objects: HashSet::from([SpaceObjectKind::Asteroid]),
@@ -1656,18 +1662,6 @@ pub fn record_trajectories(
 
         let laser_col_reward = CollisionAward {
             self_vel: rship_vel,
-            length_scale: 2.0 * ENEMY_SHIP_RADIUS,
-            name: "laser_collision".to_owned(),
-            scale: -hp.laser_collision_scale,
-            objects: HashSet::from([SpaceObjectKind::Laser]),
-        };
-        proxy_award_collection
-            .components
-            .push(laser_col_reward.compute(&closest_objects));
-
-        let laser_col_reward = CollisionAward {
-            self_vel: rship_vel,
-            length_scale: 2.0 * ENEMY_SHIP_RADIUS,
             name: "laser_collision".to_owned(),
             scale: -hp.laser_collision_scale,
             objects: HashSet::from([SpaceObjectKind::Laser]),
@@ -1742,15 +1736,20 @@ pub fn record_trajectories(
     for (i, (entity, state, _, proxy_reward_collection)) in ship_data.into_iter().enumerate() {
         let logits = &all_logits[i * POLICY_OUTPUT_DIM..(i + 1) * POLICY_OUTPUT_DIM];
 
-        let turn_idx = softmax_sample(&logits[0..3], &mut rng);
-        let thrust_idx = softmax_sample(&logits[3..5], &mut rng);
-        let laser_idx = softmax_sample(&logits[5..7], &mut rng);
+        let temp = hp.infer_temp;
+        let turn_l: Vec<f32> = logits[0..3].iter().map(|&x| x / temp).collect();
+        let thrust_l: Vec<f32> = logits[3..5].iter().map(|&x| x / temp).collect();
+        let laser_l: Vec<f32> = logits[5..7].iter().map(|&x| x / temp).collect();
+
+        let turn_idx = softmax_sample(&turn_l, &mut rng);
+        let thrust_idx = softmax_sample(&thrust_l, &mut rng);
+        let laser_idx = softmax_sample(&laser_l, &mut rng);
 
         // Compute and store log prob at selection time so PPO ratios are always
         // anchored to the policy that actually generated this action.
-        let turn_lps = log_softmax_cpu(&logits[0..3]);
-        let thrust_lps = log_softmax_cpu(&logits[3..5]);
-        let laser_lps = log_softmax_cpu(&logits[5..7]);
+        let turn_lps = log_softmax_cpu(&turn_l);
+        let thrust_lps = log_softmax_cpu(&thrust_l);
+        let laser_lps = log_softmax_cpu(&laser_l);
         let old_log_prob = turn_lps[turn_idx] + thrust_lps[thrust_idx] + laser_lps[laser_idx];
 
         let action = Action {
@@ -1825,7 +1824,6 @@ impl ProxyAwardComputer for ProximityAward {
 
 struct CollisionAward {
     self_vel: Vec2,
-    length_scale: f32,
     name: String,
     scale: f32,
     objects: HashSet<SpaceObjectKind>,
@@ -1837,7 +1835,11 @@ impl ProxyAwardComputer for CollisionAward {
             .into_iter()
             .filter(|SpaceObject { kind, .. }| self.objects.contains(&kind));
         let mut col_reward = 0.0f32;
-        for SpaceObject { pos, vel, .. } in relevant_objects {
+        for SpaceObject {
+            pos, vel, radius, ..
+        } in relevant_objects
+        {
+            let length_scale = radius + ENEMY_SHIP_RADIUS;
             let rel_vel = vel - self.self_vel;
             let dist_sq = pos.length_squared();
             if dist_sq < 1e-6 {
@@ -1851,7 +1853,7 @@ impl ProxyAwardComputer for CollisionAward {
             // time = distance / speed_towards = dist² / (-dot)
             let time_to_hit = dist_sq / (-dot);
             let future_pos = pos + rel_vel * time_to_hit;
-            let rel_distance = (self.length_scale) / (self.length_scale + future_pos.length());
+            let rel_distance = (length_scale) / (length_scale + future_pos.length());
             col_reward += self.scale * rel_distance / time_to_hit;
         }
         return ProxyAward {

@@ -103,6 +103,11 @@ pub struct HyperParams {
     /// Between queries the last action is simply repeated.
     pub nn_query_time_ms: u64,
 
+    // --- Inference sampling ---
+    /// Temperature for action sampling: logits are divided by this before softmax.
+    /// < 1.0 = more deterministic, > 1.0 = more random, 1.0 = default.
+    pub infer_temp: f32,
+
     // --- Device selection ---
     /// Backend used for policy inference on the game thread (gpu or cpu).
     #[serde(default)]
@@ -204,6 +209,7 @@ impl fmt::Display for HyperParams {
 
         writeln!(f, "\n  [Inference Throttling]")?;
         writeln!(f, "    nn_query_time_ms:      {}", self.nn_query_time_ms)?;
+        writeln!(f, "    infer_temp:            {}", self.infer_temp)?;
 
         writeln!(f, "\n  [Device Selection]")?;
         writeln!(f, "    infer_device:          {}", self.infer_device)?;
@@ -241,6 +247,7 @@ impl Default for HyperParams {
             movement_reward_scale: 0.0,
             weight_decay: 1e-4,
             nn_query_time_ms: 500,
+            infer_temp: 1.0,
             infer_device: DeviceChoice::Cpu,
             train_device: DeviceChoice::Gpu,
         }
@@ -333,6 +340,8 @@ pub struct Cli {
     pub weight_decay: Option<f64>,
     #[arg(long)]
     pub nn_query_time_ms: Option<u64>,
+    #[arg(long)]
+    pub infer_temp: Option<f32>,
 }
 
 /// Load and merge hyperparameters:
@@ -463,6 +472,9 @@ pub fn load_config(cli: &Cli) -> HyperParams {
     }
     if let Some(v) = cli.nn_query_time_ms {
         hp.nn_query_time_ms = v;
+    }
+    if let Some(v) = cli.infer_temp {
+        hp.infer_temp = v;
     }
 
     hp
